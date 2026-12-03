@@ -94,13 +94,31 @@ public sealed class CopyMirrorSettings
     public int PollIntervalMs { get; set; } = 3500;
 }
 
+/// <summary>Un slot del pool con quote propio.</summary>
+public sealed class CopyMirrorPoolSlotConfig
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public decimal QuoteUsdt { get; set; } = 30m;
+}
+
 /// <summary>Config del pool global de trades (compartido entre leads).</summary>
 public sealed class CopyMirrorHubConfig
 {
+    /// <summary>Lista ordenada de slots (fuente de verdad). Acquire = primer libre.</summary>
+    public List<CopyMirrorPoolSlotConfig> Slots { get; set; } = [];
+    /// <summary>Compat/derivado: Slots.Count.</summary>
     public int PoolSlots { get; set; } = 3;
+    /// <summary>Compat/derivado: quote por defecto al añadir (primer slot o 30).</summary>
     public decimal QuotePerTradeUsdt { get; set; } = 30m;
     /// <summary>Auto-cierre solo con profit neto tras fees si supera estas horas.</summary>
     public int MaxHoldHours { get; set; } = 8;
+}
+
+public sealed class CopyMirrorPoolSlotStatus
+{
+    public Guid Id { get; init; }
+    public decimal QuoteUsdt { get; init; }
+    public bool Busy { get; init; }
 }
 
 public sealed class CopyMirrorPoolLotStatus
@@ -115,6 +133,7 @@ public sealed class CopyMirrorPoolLotStatus
     public decimal OpenFeesUsdt { get; init; }
     public DateTime OpenedAtUtc { get; init; }
     public Guid SlotId { get; init; }
+    public decimal QuoteUsdt { get; init; }
 }
 
 public sealed class CopyMirrorEvent
@@ -198,5 +217,6 @@ public sealed class CopyMirrorStatus
     public int PoolSlotsTotal { get; init; }
     public int PoolSlotsBusy { get; init; }
     public int PoolSlotsFree { get; init; }
+    public IReadOnlyList<CopyMirrorPoolSlotStatus> PoolSlots { get; init; } = [];
     public IReadOnlyList<CopyMirrorPoolLotStatus> PoolLots { get; init; } = [];
 }

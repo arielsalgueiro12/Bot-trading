@@ -44,7 +44,7 @@ public sealed class CopyMirrorService(
     private DateTime _spotBoardCacheUtc = DateTime.MinValue;
     private static readonly TimeSpan SpotBoardCacheTtl = TimeSpan.FromMinutes(12);
     private int _restored;
-    private CopyMirrorHubConfig _hubConfig = new();
+    private CopyMirrorHubConfig _hubConfig = NormalizeHub(new CopyMirrorHubConfig());
     private readonly HashSet<Guid> _busySlots = [];
     private const decimal AutoCloseMinNetUsdt = 0.01m;
     private const decimal FuturesTakerFeeRate = 0.0004m;
@@ -95,8 +95,9 @@ public sealed class CopyMirrorService(
             }
 
             var lots = SnapshotPoolLotsUnlocked();
-            var busy = _busySlots.Count;
-            var total = Math.Clamp(_hubConfig.PoolSlots, 1, 10);
+            var slotStates = SnapshotPoolSlotStatesUnlocked();
+            var busy = slotStates.Count(s => s.Busy);
+            var total = slotStates.Count;
             return new CopyMirrorStatus
             {
                 ActiveCount = sessions.Count,
@@ -127,6 +128,7 @@ public sealed class CopyMirrorService(
                 PoolSlotsTotal = total,
                 PoolSlotsBusy = busy,
                 PoolSlotsFree = Math.Max(0, total - busy),
+                PoolSlots = slotStates,
                 PoolLots = lots
             };
         }
@@ -143,21 +145,48 @@ public sealed class CopyMirrorService(
     public void UpdateHubConfig(CopyMirrorHubConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
+        string summary;
         lock (_gate)
         {
-            _hubConfig = NormalizeHub(config);
+            var normalized = NormalizeHub(config);
+            foreach (var busyId in _busySlots)
+            {
+                if (normalized.Slots.All(s => s.Id != busyId))
+                {
+                    throw new InvalidOperationException(
+                        "No se puede eliminar un slot ocupado. Cierra el trade o libera el slot antes.");
+                }
+            }
+
+            // Slots busy mantienen su quote hasta el cierre.
+            foreach (var slot in normalized.Slots)
+            {
+                if (!_busySlots.Contains(slot.Id))
+                {
+                    continue;
+                }
+
+                var prev = _hubConfig.Slots.FirstOrDefault(s => s.Id == slot.Id);
+                if (prev is not null)
+                {
+                    slot.QuoteUsdt = prev.QuoteUsdt;
+                }
+            }
+
+            _hubConfig = normalized;
             foreach (var session in _sessions.Values)
             {
                 session.Settings.QuotePerTradeUsdt = _hubConfig.QuotePerTradeUsdt;
                 session.Settings.MaxOpenPositions = _hubConfig.PoolSlots;
             }
+
+            summary =
+                $"Pool actualizado: {string.Join("+", _hubConfig.Slots.Select(s => $"{s.QuoteUsdt:0}"))} USDT " +
+                $"({_hubConfig.Slots.Count} slots), maxHold={_hubConfig.MaxHoldHours}h.";
         }
 
         _ = PersistHubConfigAsync();
-        PushHubEventStandalone(
-            "info",
-            $"Pool actualizado: {_hubConfig.PoolSlots} slots × {_hubConfig.QuotePerTradeUsdt:0.##} USDT, " +
-            $"maxHold={_hubConfig.MaxHoldHours}h (auto-cierre solo con profit neto).");
+        PushHubEventStandalone("info", summary);
     }
 
     public int GetRecommendedDelayMs()
@@ -670,7 +699,7 @@ public sealed class CopyMirrorService(
     {
         public decimal AvgEntry { get; init; }
         public decimal OpenFeesUsdt { get; init; }
-        public Guid SlotId { get; init; }
+        public Guid SlotId { get; set; }
         public DateTime OpenedAtUtc { get; init; } = DateTime.UtcNow;
     }
 
@@ -982,21 +1011,24 @@ public sealed class CopyMirrorService(
         var actionLabel = intent.IsOpen ? "BUY" : "SELL";
 
         Guid? reservedSlot = null;
+        decimal reservedQuote = 0m;
         if (intent.IsOpen)
         {
-            if (!TryReserveOpenSlot(session, order.Symbol, intent.PositionSide, venue.Value, out var slotId, out var openSkip))
+            if (!TryReserveOpenSlot(
+                    session, order.Symbol, intent.PositionSide, venue.Value,
+                    out var slotId, out reservedQuote, out var openSkip))
             {
                 PushHubEvent(session, "info",
                     $"[{DisplayName(session)}] OPEN {order.Symbol} omitido: {openSkip}",
                     order.Symbol, actionLabel, settings.DryRun ? "dryrun" : "live",
-                    null, order.AvgPrice, HubQuote(), order.OrderTimeMs, detectDelayMs);
+                    null, order.AvgPrice, DefaultHubQuote(), order.OrderTimeMs, detectDelayMs);
                 return;
             }
 
             reservedSlot = slotId;
         }
 
-        var quote = HubQuote();
+        var quote = intent.IsOpen ? reservedQuote : DefaultHubQuote();
         if (settings.DryRun)
         {
             if (intent.IsOpen && reservedSlot is { } drySlot)
@@ -1077,29 +1109,33 @@ public sealed class CopyMirrorService(
         string positionSide,
         MirrorVenue venue,
         out Guid slotId,
+        out decimal quoteUsdt,
         out string skipReason)
     {
         slotId = Guid.Empty;
+        quoteUsdt = 0m;
         skipReason = string.Empty;
         if (HasOpenLot(session, symbol, positionSide, venue))
         {
             skipReason =
                 $"ya hay {positionSide} en {symbol}; no se refuerza " +
-                $"(1 entrada de {HubQuote():0.##} USDT por simbolo).";
+                $"(1 entrada por simbolo/lado).";
             return false;
         }
 
         lock (_gate)
         {
-            var max = Math.Clamp(_hubConfig.PoolSlots, 1, 10);
-            if (_busySlots.Count >= max)
+            var free = _hubConfig.Slots.FirstOrDefault(s => !_busySlots.Contains(s.Id));
+            if (free is null)
             {
+                var total = Math.Max(1, _hubConfig.Slots.Count);
                 skipReason =
-                    $"pool sin slots libres ({_busySlots.Count}/{max}). Esperando un cierre.";
+                    $"pool sin slots libres ({_busySlots.Count}/{total}). Esperando un cierre.";
                 return false;
             }
 
-            slotId = Guid.NewGuid();
+            slotId = free.Id;
+            quoteUsdt = free.QuoteUsdt;
             _busySlots.Add(slotId);
             return true;
         }
@@ -1118,12 +1154,37 @@ public sealed class CopyMirrorService(
         }
     }
 
-    private decimal HubQuote()
+    private decimal DefaultHubQuote()
     {
         lock (_gate)
         {
-            return decimal.Round(Math.Clamp(_hubConfig.QuotePerTradeUsdt, 20m, 5000m), 0, MidpointRounding.AwayFromZero);
+            return SlotQuoteUnlocked(Guid.Empty);
         }
+    }
+
+    private decimal ResolveOpenQuote(Guid? reservedSlot)
+    {
+        lock (_gate)
+        {
+            return reservedSlot is { } id && id != Guid.Empty
+                ? SlotQuoteUnlocked(id)
+                : SlotQuoteUnlocked(Guid.Empty);
+        }
+    }
+
+    private decimal SlotQuoteUnlocked(Guid slotId)
+    {
+        if (slotId != Guid.Empty)
+        {
+            var match = _hubConfig.Slots.FirstOrDefault(s => s.Id == slotId);
+            if (match is not null)
+            {
+                return match.QuoteUsdt;
+            }
+        }
+
+        return _hubConfig.Slots.FirstOrDefault()?.QuoteUsdt
+               ?? decimal.Round(Math.Clamp(_hubConfig.QuotePerTradeUsdt, 20m, 5000m), 0, MidpointRounding.AwayFromZero);
     }
 
     private static bool HasOpenLot(
@@ -1268,7 +1329,7 @@ public sealed class CopyMirrorService(
         Guid? reservedSlot,
         CancellationToken ct)
     {
-        var quote = HubQuote();
+        var quote = ResolveOpenQuote(reservedSlot);
         if (intent.IsOpen)
         {
             var fill = await execution.MarketBuyAsync(order.Symbol, quote, botId: null, ct);
@@ -1348,7 +1409,7 @@ public sealed class CopyMirrorService(
     {
         var book = intent.PositionSide == "SHORT" ? session.OpenFutShort : session.OpenFutLong;
         var basisBook = intent.PositionSide == "SHORT" ? session.FutShortBasis : session.FutLongBasis;
-        var quote = HubQuote();
+        var quote = ResolveOpenQuote(reservedSlot);
         decimal closeQty = 0m;
         LotBasis? closeBasis = null;
         if (!intent.IsOpen)
@@ -2019,14 +2080,24 @@ public sealed class CopyMirrorService(
                 await db.SaveChangesAsync(ct);
             }
 
+            var parsedSlots = DeserializeSlots(row.SlotsJson);
+            var loaded = NormalizeHub(new CopyMirrorHubConfig
+            {
+                Slots = parsedSlots ?? [],
+                PoolSlots = row.PoolSlots,
+                QuotePerTradeUsdt = row.QuotePerTradeUsdt,
+                MaxHoldHours = row.MaxHoldHours
+            });
+
             lock (_gate)
             {
-                _hubConfig = NormalizeHub(new CopyMirrorHubConfig
-                {
-                    PoolSlots = row.PoolSlots,
-                    QuotePerTradeUsdt = row.QuotePerTradeUsdt,
-                    MaxHoldHours = row.MaxHoldHours
-                });
+                _hubConfig = loaded;
+            }
+
+            // Persist synthesized slots if DB still empty (migración N×quote → lista).
+            if (string.IsNullOrWhiteSpace(row.SlotsJson))
+            {
+                await PersistHubConfigAsync();
             }
         }
         catch (Exception ex)
@@ -2034,7 +2105,7 @@ public sealed class CopyMirrorService(
             logger.LogWarning(ex, "CopyMirror load hub settings failed; using defaults.");
             lock (_gate)
             {
-                _hubConfig = new CopyMirrorHubConfig();
+                _hubConfig = NormalizeHub(new CopyMirrorHubConfig());
             }
         }
     }
@@ -2060,6 +2131,7 @@ public sealed class CopyMirrorService(
 
             row.PoolSlots = snap.PoolSlots;
             row.QuotePerTradeUsdt = snap.QuotePerTradeUsdt;
+            row.SlotsJson = SerializeSlots(snap.Slots);
             row.MaxHoldHours = snap.MaxHoldHours;
             row.UpdatedAtUtc = DateTime.UtcNow;
             await db.SaveChangesAsync();
@@ -2073,35 +2145,153 @@ public sealed class CopyMirrorService(
     private CopyMirrorHubConfig CloneHubUnlocked() =>
         new()
         {
+            Slots = _hubConfig.Slots
+                .Select(s => new CopyMirrorPoolSlotConfig { Id = s.Id, QuoteUsdt = s.QuoteUsdt })
+                .ToList(),
             PoolSlots = _hubConfig.PoolSlots,
             QuotePerTradeUsdt = _hubConfig.QuotePerTradeUsdt,
             MaxHoldHours = _hubConfig.MaxHoldHours
         };
 
-    private static CopyMirrorHubConfig NormalizeHub(CopyMirrorHubConfig c) =>
-        new()
+    private static CopyMirrorHubConfig NormalizeHub(CopyMirrorHubConfig c)
+    {
+        var hold = Math.Clamp(c.MaxHoldHours <= 0 ? 8 : c.MaxHoldHours, 2, 48);
+        var defaultQuote = decimal.Round(
+            Math.Clamp(c.QuotePerTradeUsdt <= 0 ? 30m : c.QuotePerTradeUsdt, 20m, 5000m),
+            0,
+            MidpointRounding.AwayFromZero);
+        var slots = new List<CopyMirrorPoolSlotConfig>();
+        if (c.Slots is { Count: > 0 })
         {
-            PoolSlots = Math.Clamp(c.PoolSlots <= 0 ? 3 : c.PoolSlots, 1, 10),
-            QuotePerTradeUsdt = decimal.Round(Math.Clamp(c.QuotePerTradeUsdt <= 0 ? 30m : c.QuotePerTradeUsdt, 20m, 5000m), 0, MidpointRounding.AwayFromZero),
-            MaxHoldHours = Math.Clamp(c.MaxHoldHours <= 0 ? 8 : c.MaxHoldHours, 2, 48)
+            var seen = new HashSet<Guid>();
+            foreach (var s in c.Slots.Take(10))
+            {
+                var id = s.Id == Guid.Empty ? Guid.NewGuid() : s.Id;
+                if (!seen.Add(id))
+                {
+                    id = Guid.NewGuid();
+                    seen.Add(id);
+                }
+
+                var q = decimal.Round(
+                    Math.Clamp(s.QuoteUsdt <= 0 ? defaultQuote : s.QuoteUsdt, 20m, 5000m),
+                    0,
+                    MidpointRounding.AwayFromZero);
+                slots.Add(new CopyMirrorPoolSlotConfig { Id = id, QuoteUsdt = q });
+            }
+        }
+
+        if (slots.Count == 0)
+        {
+            var n = Math.Clamp(c.PoolSlots <= 0 ? 3 : c.PoolSlots, 1, 10);
+            for (var i = 0; i < n; i++)
+            {
+                slots.Add(new CopyMirrorPoolSlotConfig { Id = Guid.NewGuid(), QuoteUsdt = defaultQuote });
+            }
+        }
+
+        return new CopyMirrorHubConfig
+        {
+            Slots = slots,
+            PoolSlots = slots.Count,
+            QuotePerTradeUsdt = slots[0].QuoteUsdt,
+            MaxHoldHours = hold
         };
+    }
+
+    private static string SerializeSlots(IReadOnlyList<CopyMirrorPoolSlotConfig> slots) =>
+        JsonSerializer.Serialize(
+            slots.Select(s => new SlotJsonDto { Id = s.Id, QuoteUsdt = s.QuoteUsdt }).ToList());
+
+    private static List<CopyMirrorPoolSlotConfig>? DeserializeSlots(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            var list = JsonSerializer.Deserialize<List<SlotJsonDto>>(json);
+            if (list is null || list.Count == 0)
+            {
+                return null;
+            }
+
+            return list
+                .Select(s => new CopyMirrorPoolSlotConfig
+                {
+                    Id = s.Id == Guid.Empty ? Guid.NewGuid() : s.Id,
+                    QuoteUsdt = s.QuoteUsdt
+                })
+                .ToList();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private sealed class SlotJsonDto
+    {
+        public Guid Id { get; set; }
+        public decimal QuoteUsdt { get; set; }
+    }
 
     private void RebuildBusySlotsUnlocked()
     {
         _busySlots.Clear();
-        foreach (var session in _sessions.Values)
+        var known = _hubConfig.Slots.Select(s => s.Id).ToHashSet();
+        var used = new HashSet<Guid>();
+        var remapped = false;
+        var bases = _sessions.Values
+            .SelectMany(s => s.SpotBasis.Values
+                .Concat(s.FutLongBasis.Values)
+                .Concat(s.FutShortBasis.Values))
+            .ToList();
+
+        foreach (var b in bases)
         {
-            foreach (var b in session.SpotBasis.Values
-                         .Concat(session.FutLongBasis.Values)
-                         .Concat(session.FutShortBasis.Values))
+            if (b.SlotId != Guid.Empty && known.Contains(b.SlotId) && used.Add(b.SlotId))
             {
-                if (b.SlotId != Guid.Empty)
-                {
-                    _busySlots.Add(b.SlotId);
-                }
+                _busySlots.Add(b.SlotId);
+                continue;
+            }
+
+            var next = _hubConfig.Slots.FirstOrDefault(s => !used.Contains(s.Id));
+            if (next is null)
+            {
+                continue;
+            }
+
+            if (b.SlotId != next.Id)
+            {
+                b.SlotId = next.Id;
+                remapped = true;
+            }
+
+            used.Add(next.Id);
+            _busySlots.Add(next.Id);
+        }
+
+        if (remapped)
+        {
+            foreach (var session in _sessions.Values.Where(s => s.Settings.Enabled))
+            {
+                PersistOpenPositions(session);
             }
         }
     }
+
+    private List<CopyMirrorPoolSlotStatus> SnapshotPoolSlotStatesUnlocked() =>
+        _hubConfig.Slots
+            .Select(s => new CopyMirrorPoolSlotStatus
+            {
+                Id = s.Id,
+                QuoteUsdt = s.QuoteUsdt,
+                Busy = _busySlots.Contains(s.Id)
+            })
+            .ToList();
 
     private List<CopyMirrorPoolLotStatus> SnapshotPoolLotsUnlocked()
     {
@@ -2126,7 +2316,8 @@ public sealed class CopyMirrorService(
                     AvgEntry = b.AvgEntry,
                     OpenFeesUsdt = b.OpenFeesUsdt,
                     OpenedAtUtc = b.OpenedAtUtc == default ? DateTime.UtcNow : b.OpenedAtUtc,
-                    SlotId = b.SlotId
+                    SlotId = b.SlotId,
+                    QuoteUsdt = SlotQuoteUnlocked(b.SlotId)
                 });
             }
 

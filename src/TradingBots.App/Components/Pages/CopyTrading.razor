@@ -241,18 +241,61 @@
         <span class="small text-muted">@st.PoolSlotsBusy / @st.PoolSlotsTotal ocupados · libres @st.PoolSlotsFree</span>
     </div>
     <div class="card-body">
+        <p class="small text-muted mb-2">
+            Cada slot tiene su propio USDT. Al abrir se usa el <strong>primer slot libre</strong> (orden de la lista).
+            Exposicion max ≈ @_hub.Slots.Sum(s => s.QuoteUsdt).ToString("0") USDT.
+        </p>
+        <div class="table-responsive mb-2">
+            <table class="table table-sm align-middle mb-0">
+                <thead>
+                <tr>
+                    <th style="width:3rem">#</th>
+                    <th>USDT</th>
+                    <th>Estado</th>
+                    <th class="text-end" style="width:9rem">Orden</th>
+                    <th class="text-end" style="width:5rem"></th>
+                </tr>
+                </thead>
+                <tbody>
+                @for (var i = 0; i < _hub.Slots.Count; i++)
+                {
+                    var idx = i;
+                    var slot = _hub.Slots[idx];
+                    var live = st.PoolSlots.FirstOrDefault(s => s.Id == slot.Id);
+                    var busy = live?.Busy == true;
+                    <tr class="@(busy ? "table-warning" : null)">
+                        <td class="small text-muted">@(idx + 1)</td>
+                        <td style="max-width:8rem">
+                            <input class="form-control form-control-sm" type="number" min="20" step="1"
+                                   disabled="@busy"
+                                   value="@slot.QuoteUsdt.ToString(CultureInfo.InvariantCulture)"
+                                   @onchange="e => OnSlotQuoteChanged(idx, e)" />
+                        </td>
+                        <td class="small">@(busy ? "Ocupado" : "Libre")</td>
+                        <td class="text-end">
+                            <button type="button" class="btn btn-sm btn-outline-secondary" disabled="@(idx == 0)"
+                                    @onclick="() => MoveHubSlot(idx, -1)" title="Subir (más prioridad)">↑</button>
+                            <button type="button" class="btn btn-sm btn-outline-secondary"
+                                    disabled="@(idx >= _hub.Slots.Count - 1)"
+                                    @onclick="() => MoveHubSlot(idx, 1)" title="Bajar">↓</button>
+                        </td>
+                        <td class="text-end">
+                            <button type="button" class="btn btn-sm btn-outline-danger"
+                                    disabled="@(busy || _hub.Slots.Count <= 1)"
+                                    @onclick="() => RemoveHubSlot(idx)" title="Eliminar">×</button>
+                        </td>
+                    </tr>
+                }
+                </tbody>
+            </table>
+        </div>
         <div class="row g-2 align-items-end">
             <div class="col-md-3">
-                <label class="form-label small mb-1">Slots concurrentes</label>
-                <input class="form-control form-control-sm" type="number" min="1" max="10" step="1"
-                       @bind="_hub.PoolSlots" @bind:event="oninput"
-                       @bind:culture="CultureInfo.InvariantCulture" />
-            </div>
-            <div class="col-md-3">
-                <label class="form-label small mb-1">USDT por trade</label>
-                <input class="form-control form-control-sm" type="number" min="20" step="1"
-                       @bind="_hub.QuotePerTradeUsdt" @bind:event="oninput"
-                       @bind:culture="CultureInfo.InvariantCulture" />
+                <button class="btn btn-sm btn-outline-secondary w-100" type="button"
+                        disabled="@(_hub.Slots.Count >= 10)"
+                        @onclick="AddHubSlot">
+                    Añadir slot
+                </button>
             </div>
             <div class="col-md-3">
                 <label class="form-label small mb-1">Max hold (horas)</label>
@@ -267,13 +310,9 @@
                 </button>
             </div>
         </div>
-        <p class="small text-muted mb-2 mt-2">
-            Exposicion max ≈ @((st.Hub.PoolSlots * st.Hub.QuotePerTradeUsdt).ToString("0")) USDT.
-            Varios leads comparten estos slots; al cerrar se libera el trade.
-        </p>
         @if (st.PoolLots.Count > 0)
         {
-            <div class="table-responsive">
+            <div class="table-responsive mt-3">
                 <table class="table table-sm mb-0 align-middle">
                     <thead>
                     <tr>
@@ -283,6 +322,7 @@
                         <th>Symbol</th>
                         <th class="text-end">Qty</th>
                         <th class="text-end">Entry</th>
+                        <th class="text-end">USDT</th>
                         <th>Abierta UTC</th>
                     </tr>
                     </thead>
@@ -296,6 +336,7 @@
                             <td>@lot.Symbol</td>
                             <td class="text-end">@lot.Qty.ToString("0.######")</td>
                             <td class="text-end">@lot.AvgEntry.ToString("0.####")</td>
+                            <td class="text-end">@(lot.QuoteUsdt > 0 ? lot.QuoteUsdt.ToString("0") : "—")</td>
                             <td class="small text-nowrap">@lot.OpenedAtUtc.ToString("MM-dd HH:mm")</td>
                         </tr>
                     }
@@ -391,7 +432,7 @@
             <div class="card-header">Resumen hub</div>
             <div class="card-body small">
                 <div><strong>Activos:</strong> @st.ActiveCount / @st.MaxConcurrent</div>
-                <div><strong>Pool:</strong> @st.PoolSlotsBusy / @st.PoolSlotsTotal · @st.Hub.QuotePerTradeUsdt.ToString("0") USDT/trade · hold @st.Hub.MaxHoldHours h</div>
+                <div><strong>Pool:</strong> @st.PoolSlotsBusy / @st.PoolSlotsTotal · @string.Join("+", st.Hub.Slots.Select(s => s.QuoteUsdt.ToString("0"))) USDT · hold @st.Hub.MaxHoldHours h</div>
                 <div><strong>Ultimo poll:</strong> @(st.LastPollUtc?.ToString("HH:mm:ss") ?? "—")</div>
                 <div><strong>Delay poll:</strong> @st.RecommendedDelayMs ms @(st.FailStreak > 0 ? $"(backoff fail={st.FailStreak})" : "")</div>
                 <div><strong>Vistos / buy / sell:</strong> @st.SeenOrders / @st.MirroredBuys / @st.MirroredSells</div>
@@ -835,6 +876,68 @@
 
     private void ClearMirrorDetail() => _selectedLeadId = null;
 
+    private void AddHubSlot()
+    {
+        if (_hub.Slots.Count >= 10)
+        {
+            return;
+        }
+
+        var quote = _hub.Slots.LastOrDefault()?.QuoteUsdt
+                    ?? (_hub.QuotePerTradeUsdt > 0 ? _hub.QuotePerTradeUsdt : 30m);
+        _hub.Slots.Add(new CopyMirrorPoolSlotConfig
+        {
+            Id = Guid.NewGuid(),
+            QuoteUsdt = quote
+        });
+    }
+
+    private void RemoveHubSlot(int index)
+    {
+        if (index < 0 || index >= _hub.Slots.Count || _hub.Slots.Count <= 1)
+        {
+            return;
+        }
+
+        var st = Mirror.GetStatus();
+        var id = _hub.Slots[index].Id;
+        if (st.PoolSlots.Any(s => s.Id == id && s.Busy))
+        {
+            _error = "No se puede eliminar un slot ocupado.";
+            return;
+        }
+
+        _hub.Slots.RemoveAt(index);
+    }
+
+    private void MoveHubSlot(int index, int delta)
+    {
+        var target = index + delta;
+        if (index < 0 || index >= _hub.Slots.Count || target < 0 || target >= _hub.Slots.Count)
+        {
+            return;
+        }
+
+        (_hub.Slots[index], _hub.Slots[target]) = (_hub.Slots[target], _hub.Slots[index]);
+    }
+
+    private void OnSlotQuoteChanged(int index, ChangeEventArgs e)
+    {
+        if (index < 0 || index >= _hub.Slots.Count)
+        {
+            return;
+        }
+
+        var raw = e.Value?.ToString() ?? "";
+        if (!decimal.TryParse(raw, NumberStyles.Number, CultureInfo.InvariantCulture, out var q) &&
+            !decimal.TryParse(raw, NumberStyles.Number, CultureInfo.CurrentCulture, out q))
+        {
+            return;
+        }
+
+        _hub.Slots[index].QuoteUsdt = Math.Clamp(decimal.Round(q, 0, MidpointRounding.AwayFromZero), 20m, 5000m);
+    }
+
     private Task SaveHubAsync()
     {
         _savingHub = true;
@@ -843,14 +946,17 @@
         {
             Mirror.UpdateHubConfig(new CopyMirrorHubConfig
             {
-                PoolSlots = _hub.PoolSlots,
-                QuotePerTradeUsdt = _hub.QuotePerTradeUsdt,
-                MaxHoldHours = _hub.MaxHoldHours
+                Slots = _hub.Slots
+                    .Select(s => new CopyMirrorPoolSlotConfig { Id = s.Id, QuoteUsdt = s.QuoteUsdt })
+                    .ToList(),
+                MaxHoldHours = _hub.MaxHoldHours,
+                QuotePerTradeUsdt = _hub.Slots.FirstOrDefault()?.QuoteUsdt ?? 30m,
+                PoolSlots = _hub.Slots.Count
             });
             _hub = Mirror.GetHubConfig();
             _info =
-                $"Pool guardado: {_hub.PoolSlots} slots × {_hub.QuotePerTradeUsdt:0} USDT, " +
-                $"maxHold={_hub.MaxHoldHours}h (auto-cierre solo con profit neto).";
+                $"Pool guardado: {string.Join("+", _hub.Slots.Select(s => $"{s.QuoteUsdt:0}"))} USDT " +
+                $"({_hub.Slots.Count} slots), maxHold={_hub.MaxHoldHours}h.";
         }
         catch (Exception ex)
         {

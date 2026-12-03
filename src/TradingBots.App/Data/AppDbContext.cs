@@ -177,6 +177,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
         {
             entity.HasKey(x => x.Id);
             entity.Property(x => x.QuotePerTradeUsdt).HasColumnType("decimal(18,2)");
+            entity.Property(x => x.SlotsJson).HasColumnType("text");
         });
 
         modelBuilder.Entity<CopyMirrorPersistedEvent>(entity =>

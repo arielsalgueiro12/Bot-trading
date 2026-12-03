@@ -642,13 +642,17 @@ using (var scope = app.Services.CreateScope())
                 "Id" integer PRIMARY KEY,
                 "PoolSlots" integer NOT NULL DEFAULT 3,
                 "QuotePerTradeUsdt" numeric(18,2) NOT NULL DEFAULT 30,
+                "SlotsJson" text NOT NULL DEFAULT '',
                 "MaxHoldHours" integer NOT NULL DEFAULT 8,
                 "UpdatedAtUtc" timestamp with time zone NOT NULL DEFAULT NOW()
             );
             """);
         await db.Database.ExecuteSqlRawAsync("""
-            INSERT INTO "CopyMirrorHubSettings" ("Id", "PoolSlots", "QuotePerTradeUsdt", "MaxHoldHours", "UpdatedAtUtc")
-            VALUES (1, 3, 30, 8, NOW())
+            ALTER TABLE "CopyMirrorHubSettings" ADD COLUMN IF NOT EXISTS "SlotsJson" text NOT NULL DEFAULT '';
+            """);
+        await db.Database.ExecuteSqlRawAsync("""
+            INSERT INTO "CopyMirrorHubSettings" ("Id", "PoolSlots", "QuotePerTradeUsdt", "SlotsJson", "MaxHoldHours", "UpdatedAtUtc")
+            VALUES (1, 3, 30, '', 8, NOW())
             ON CONFLICT ("Id") DO NOTHING;
             """);
     }
@@ -740,17 +744,27 @@ using (var scope = app.Services.CreateScope())
                     Id INTEGER PRIMARY KEY,
                     PoolSlots INTEGER NOT NULL DEFAULT 3,
                     QuotePerTradeUsdt REAL NOT NULL DEFAULT 30,
+                    SlotsJson TEXT NOT NULL DEFAULT '',
                     MaxHoldHours INTEGER NOT NULL DEFAULT 8,
                     UpdatedAtUtc TEXT NOT NULL
                 );
                 """);
             await db.Database.ExecuteSqlRawAsync(
                 """
-                INSERT OR IGNORE INTO CopyMirrorHubSettings (Id, PoolSlots, QuotePerTradeUsdt, MaxHoldHours, UpdatedAtUtc)
-                VALUES (1, 3, 30, 8, datetime('now'));
+                INSERT OR IGNORE INTO CopyMirrorHubSettings (Id, PoolSlots, QuotePerTradeUsdt, SlotsJson, MaxHoldHours, UpdatedAtUtc)
+                VALUES (1, 3, 30, '', 8, datetime('now'));
                 """);
         }
         catch (SqliteException)
+        {
+        }
+
+        try
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """ALTER TABLE CopyMirrorHubSettings ADD COLUMN SlotsJson TEXT NOT NULL DEFAULT '';""");
+        }
+        catch (SqliteException ex) when (ex.Message.Contains("duplicate column", StringComparison.OrdinalIgnoreCase))
         {
         }
     }
