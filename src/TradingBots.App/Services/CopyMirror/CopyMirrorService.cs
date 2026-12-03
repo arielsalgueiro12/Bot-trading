@@ -868,12 +868,11 @@ public sealed class CopyMirrorService(
         var venueTag = venue == MirrorVenue.Spot ? "Spot" : "Futures";
         var actionLabel = intent.IsOpen ? "BUY" : "SELL";
 
-        if (intent.IsOpen && !CanOpenNewPosition(session, order.Symbol, intent.PositionSide, venue.Value, settings))
+        if (intent.IsOpen &&
+            !CanOpenNewPosition(session, order.Symbol, intent.PositionSide, venue.Value, settings, out var openSkip))
         {
-            var openCount = CountOpenPositions(session);
             PushHubEvent(session, "info",
-                $"[{DisplayName(session)}] OPEN {order.Symbol} omitido: max {settings.MaxOpenPositions} " +
-                $"posiciones abiertas ({openCount}). Esperando un cierre.",
+                $"[{DisplayName(session)}] OPEN {order.Symbol} omitido: {openSkip}",
                 order.Symbol, actionLabel, settings.DryRun ? "dryrun" : "live",
                 null, order.AvgPrice, settings.QuotePerTradeUsdt, order.OrderTimeMs, detectDelayMs);
             return;
@@ -940,37 +939,56 @@ public sealed class CopyMirrorService(
     }
 
     /// <summary>
-    /// Permite OPEN si hay hueco bajo MaxOpenPositions, o si ya hay posicion en el mismo
-    /// simbolo/lado (añadir tamaño no consume un slot nuevo).
+    /// Permite OPEN solo si no hay ya posicion en ese simbolo/lado
+    /// y hay hueco bajo MaxOpenPositions.
+    /// No refuerza (evita 16x30 USDT sobre el mismo short).
     /// </summary>
     private static bool CanOpenNewPosition(
         MirrorSession session,
         string symbol,
         string positionSide,
         MirrorVenue venue,
-        CopyMirrorSettings settings)
+        CopyMirrorSettings settings,
+        out string skipReason)
     {
+        skipReason = string.Empty;
         var max = Math.Clamp(settings.MaxOpenPositions <= 0 ? 3 : settings.MaxOpenPositions, 1, 20);
-        if (venue == MirrorVenue.Spot)
+        if (HasOpenLot(session, symbol, positionSide, venue))
         {
-            if (session.OpenQty.TryGetValue(symbol, out var q) && q > 0m)
-            {
-                return true;
-            }
-        }
-        else if (positionSide == "SHORT")
-        {
-            if (session.OpenFutShort.TryGetValue(symbol, out var q) && q > 0m)
-            {
-                return true;
-            }
-        }
-        else if (session.OpenFutLong.TryGetValue(symbol, out var q) && q > 0m)
-        {
-            return true;
+            skipReason =
+                $"ya hay {positionSide} en {symbol}; no se refuerza " +
+                $"(presupuesto: 1 entrada de {settings.QuotePerTradeUsdt:0.##} USDT por simbolo).";
+            return false;
         }
 
-        return CountOpenPositions(session) < max;
+        var openCount = CountOpenPositions(session);
+        if (openCount >= max)
+        {
+            skipReason =
+                $"max {max} posiciones abiertas ({openCount}). Esperando un cierre.";
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool HasOpenLot(
+        MirrorSession session,
+        string symbol,
+        string positionSide,
+        MirrorVenue venue)
+    {
+        if (venue == MirrorVenue.Spot)
+        {
+            return session.OpenQty.TryGetValue(symbol, out var spotQty) && spotQty > 0m;
+        }
+
+        if (positionSide == "SHORT")
+        {
+            return session.OpenFutShort.TryGetValue(symbol, out var shortQty) && shortQty > 0m;
+        }
+
+        return session.OpenFutLong.TryGetValue(symbol, out var longQty) && longQty > 0m;
     }
 
     private enum MirrorVenue

@@ -87,6 +87,7 @@ public sealed class CopyMirrorSettings
     public decimal QuotePerTradeUsdt { get; set; } = 15m;
     /// <summary>
     /// Maximo de posiciones abiertas a la vez (Spot+Fut L+Fut S).
+    /// 1 entrada por simbolo/lado: no se refuerza mientras siga abierta.
     /// Si se alcanza, se omiten nuevos OPEN; los CLOSE siguen.
     /// </summary>
     public int MaxOpenPositions { get; set; } = 3;
