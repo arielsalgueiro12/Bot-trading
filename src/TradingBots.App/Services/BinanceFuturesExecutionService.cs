@@ -24,6 +24,8 @@ public interface IBinanceFuturesExecutionService
         bool quoteIsNotional,
         int leverage,
         CancellationToken ct = default);
+    /// <summary>Precio mark/last Futures para evaluar PnL de timeout.</summary>
+    Task<decimal> GetMarkPriceAsync(string symbol, CancellationToken ct = default);
 }
 
 public sealed record FuturesOpenPosition(string Symbol, string PositionSide, decimal Quantity);
@@ -770,6 +772,12 @@ public sealed class BinanceFuturesExecutionService(
             _dualSidePosition = true;
             return true;
         }
+    }
+
+    public async Task<decimal> GetMarkPriceAsync(string symbol, CancellationToken ct = default)
+    {
+        var settings = await settingsService.GetActiveSettingsAsync();
+        return await GetMarkPriceAsync(settings, symbol.Trim().ToUpperInvariant(), ct);
     }
 
     private async Task<decimal> GetMarkPriceAsync(BinanceConnectionSettings settings, string symbol, CancellationToken ct)

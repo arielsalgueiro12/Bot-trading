@@ -86,13 +86,35 @@ public sealed class CopyMirrorSettings
     public string LeadNickname { get; set; } = string.Empty;
     public decimal QuotePerTradeUsdt { get; set; } = 15m;
     /// <summary>
-    /// Maximo de posiciones abiertas a la vez (Spot+Fut L+Fut S).
+    /// Legacy por mirror. El freno real es el pool global (PoolSlots).
     /// 1 entrada por simbolo/lado: no se refuerza mientras siga abierta.
-    /// Si se alcanza, se omiten nuevos OPEN; los CLOSE siguen.
     /// </summary>
     public int MaxOpenPositions { get; set; } = 3;
     /// <summary>Minimo recomendado 3s: el order-history publico de Binance rate-limita fuerte.</summary>
     public int PollIntervalMs { get; set; } = 3500;
+}
+
+/// <summary>Config del pool global de trades (compartido entre leads).</summary>
+public sealed class CopyMirrorHubConfig
+{
+    public int PoolSlots { get; set; } = 3;
+    public decimal QuotePerTradeUsdt { get; set; } = 30m;
+    /// <summary>Auto-cierre solo con profit neto tras fees si supera estas horas.</summary>
+    public int MaxHoldHours { get; set; } = 8;
+}
+
+public sealed class CopyMirrorPoolLotStatus
+{
+    public string LeadPortfolioId { get; init; } = string.Empty;
+    public string LeadNickname { get; init; } = string.Empty;
+    public string Symbol { get; init; } = string.Empty;
+    public string PositionSide { get; init; } = string.Empty;
+    public string Venue { get; init; } = string.Empty;
+    public decimal Qty { get; init; }
+    public decimal AvgEntry { get; init; }
+    public decimal OpenFeesUsdt { get; init; }
+    public DateTime OpenedAtUtc { get; init; }
+    public Guid SlotId { get; init; }
 }
 
 public sealed class CopyMirrorEvent
@@ -171,4 +193,10 @@ public sealed class CopyMirrorStatus
     public int RecommendedDelayMs { get; init; }
     public IReadOnlyDictionary<string, decimal> OpenSpotQty { get; init; } =
         new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+
+    public CopyMirrorHubConfig Hub { get; init; } = new();
+    public int PoolSlotsTotal { get; init; }
+    public int PoolSlotsBusy { get; init; }
+    public int PoolSlotsFree { get; init; }
+    public IReadOnlyList<CopyMirrorPoolLotStatus> PoolLots { get; init; } = [];
 }

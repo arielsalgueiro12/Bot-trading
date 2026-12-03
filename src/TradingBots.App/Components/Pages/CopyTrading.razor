@@ -183,22 +183,8 @@
                     <div class="form-text">@VenueHelp(_form.VenueMode)</div>
                 </div>
 
-                <div class="row g-2">
-                    <div class="col-6">
-                        <label class="form-label small mb-1">USDT por trade</label>
-                        <input class="form-control form-control-sm" type="number" min="20" step="1"
-                               @bind="_form.QuotePerTradeUsdt"
-                               @bind:event="oninput"
-                               @bind:culture="CultureInfo.InvariantCulture" />
-                    </div>
-                    <div class="col-6">
-                        <label class="form-label small mb-1">Max posiciones abiertas</label>
-                        <input class="form-control form-control-sm" type="number" min="1" max="20" step="1"
-                               @bind="_form.MaxOpenPositions"
-                               @bind:event="oninput"
-                               @bind:culture="CultureInfo.InvariantCulture" />
-                        <div class="form-text">Con ~100 USDT y 30/trade → 3. Sin refuerzos: 1 entrada por simbolo.</div>
-                    </div>
+                <div class="form-text mb-1">
+                    USDT/trade y slots salen del <strong>Pool de trades</strong> (abajo/arriba). Este mirror solo elige lead y venue.
                 </div>
 
                 <div class="row g-2">
@@ -249,6 +235,77 @@
 @{
     var st = Mirror.GetStatus();
 }
+<div class="card mb-4">
+    <div class="card-header d-flex justify-content-between align-items-center gap-2">
+        <span>Pool de trades (global · multi-lead)</span>
+        <span class="small text-muted">@st.PoolSlotsBusy / @st.PoolSlotsTotal ocupados · libres @st.PoolSlotsFree</span>
+    </div>
+    <div class="card-body">
+        <div class="row g-2 align-items-end">
+            <div class="col-md-3">
+                <label class="form-label small mb-1">Slots concurrentes</label>
+                <input class="form-control form-control-sm" type="number" min="1" max="10" step="1"
+                       @bind="_hub.PoolSlots" @bind:event="oninput"
+                       @bind:culture="CultureInfo.InvariantCulture" />
+            </div>
+            <div class="col-md-3">
+                <label class="form-label small mb-1">USDT por trade</label>
+                <input class="form-control form-control-sm" type="number" min="20" step="1"
+                       @bind="_hub.QuotePerTradeUsdt" @bind:event="oninput"
+                       @bind:culture="CultureInfo.InvariantCulture" />
+            </div>
+            <div class="col-md-3">
+                <label class="form-label small mb-1">Max hold (horas)</label>
+                <input class="form-control form-control-sm" type="number" min="2" max="48" step="1"
+                       @bind="_hub.MaxHoldHours" @bind:event="oninput"
+                       @bind:culture="CultureInfo.InvariantCulture" />
+                <div class="form-text">Auto-cierre solo si hay profit neto tras fees.</div>
+            </div>
+            <div class="col-md-3">
+                <button class="btn btn-sm btn-outline-primary w-100" type="button" @onclick="SaveHubAsync" disabled="@_savingHub">
+                    @(_savingHub ? "Guardando..." : "Guardar pool")
+                </button>
+            </div>
+        </div>
+        <p class="small text-muted mb-2 mt-2">
+            Exposicion max ≈ @((st.Hub.PoolSlots * st.Hub.QuotePerTradeUsdt).ToString("0")) USDT.
+            Varios leads comparten estos slots; al cerrar se libera el trade.
+        </p>
+        @if (st.PoolLots.Count > 0)
+        {
+            <div class="table-responsive">
+                <table class="table table-sm mb-0 align-middle">
+                    <thead>
+                    <tr>
+                        <th>Lead</th>
+                        <th>Venue</th>
+                        <th>Side</th>
+                        <th>Symbol</th>
+                        <th class="text-end">Qty</th>
+                        <th class="text-end">Entry</th>
+                        <th>Abierta UTC</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    @foreach (var lot in st.PoolLots)
+                    {
+                        <tr>
+                            <td class="small">@(string.IsNullOrWhiteSpace(lot.LeadNickname) ? ShortId(lot.LeadPortfolioId) : lot.LeadNickname)</td>
+                            <td>@lot.Venue</td>
+                            <td>@lot.PositionSide</td>
+                            <td>@lot.Symbol</td>
+                            <td class="text-end">@lot.Qty.ToString("0.######")</td>
+                            <td class="text-end">@lot.AvgEntry.ToString("0.####")</td>
+                            <td class="small text-nowrap">@lot.OpenedAtUtc.ToString("MM-dd HH:mm")</td>
+                        </tr>
+                    }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </div>
+</div>
+
 <div class="card mb-4">
     <div class="card-header">Mirrors activos (@st.ActiveCount / @st.MaxConcurrent)</div>
     <div class="card-body p-0">
@@ -334,6 +391,7 @@
             <div class="card-header">Resumen hub</div>
             <div class="card-body small">
                 <div><strong>Activos:</strong> @st.ActiveCount / @st.MaxConcurrent</div>
+                <div><strong>Pool:</strong> @st.PoolSlotsBusy / @st.PoolSlotsTotal · @st.Hub.QuotePerTradeUsdt.ToString("0") USDT/trade · hold @st.Hub.MaxHoldHours h</div>
                 <div><strong>Ultimo poll:</strong> @(st.LastPollUtc?.ToString("HH:mm:ss") ?? "—")</div>
                 <div><strong>Delay poll:</strong> @st.RecommendedDelayMs ms @(st.FailStreak > 0 ? $"(backoff fail={st.FailStreak})" : "")</div>
                 <div><strong>Vistos / buy / sell:</strong> @st.SeenOrders / @st.MirroredBuys / @st.MirroredSells</div>
@@ -529,12 +587,14 @@
         MaxOpenPositions = 3,
         PollIntervalMs = 3500
     };
+    private CopyMirrorHubConfig _hub = new();
     private BoardTab _boardTab = BoardTab.Spot;
     private string _futuresSort = "PNL";
     private string _futuresNickname = "";
     private string? _selectedLeadId;
     private bool _loadingBoard;
     private bool _starting;
+    private bool _savingHub;
     private string? _error;
     private string? _info;
     private string? _boardNote;
@@ -548,6 +608,7 @@
     protected override async Task OnInitializedAsync()
     {
         var st = Mirror.GetStatus();
+        _hub = Mirror.GetHubConfig();
         var first = st.Sessions.FirstOrDefault();
         _form = new CopyMirrorSettings
         {
@@ -702,9 +763,10 @@
         try
         {
             // Enteros estables: evita carrera @bind onchange (click sin blur → valor viejo).
-            var quote = decimal.Round(Math.Clamp(_form.QuotePerTradeUsdt, 20m, 5000m), 0, MidpointRounding.AwayFromZero);
+            var hub = Mirror.GetHubConfig();
+            var quote = hub.QuotePerTradeUsdt;
             var lev = Math.Clamp(_form.FuturesLeverage <= 0 ? 1 : _form.FuturesLeverage, 1, 5);
-            var maxOpen = Math.Clamp(_form.MaxOpenPositions <= 0 ? 3 : _form.MaxOpenPositions, 1, 20);
+            var maxOpen = hub.PoolSlots;
             var poll = Math.Clamp(_form.PollIntervalMs <= 0 ? 3500 : _form.PollIntervalMs, 2500, 30_000);
             _form.QuotePerTradeUsdt = quote;
             _form.FuturesLeverage = lev;
@@ -772,6 +834,35 @@
         _selectedLeadId = leadPortfolioId;
 
     private void ClearMirrorDetail() => _selectedLeadId = null;
+
+    private Task SaveHubAsync()
+    {
+        _savingHub = true;
+        _error = null;
+        try
+        {
+            Mirror.UpdateHubConfig(new CopyMirrorHubConfig
+            {
+                PoolSlots = _hub.PoolSlots,
+                QuotePerTradeUsdt = _hub.QuotePerTradeUsdt,
+                MaxHoldHours = _hub.MaxHoldHours
+            });
+            _hub = Mirror.GetHubConfig();
+            _info =
+                $"Pool guardado: {_hub.PoolSlots} slots × {_hub.QuotePerTradeUsdt:0} USDT, " +
+                $"maxHold={_hub.MaxHoldHours}h (auto-cierre solo con profit neto).";
+        }
+        catch (Exception ex)
+        {
+            _error = $"No se pudo guardar el pool: {ex.Message}";
+        }
+        finally
+        {
+            _savingHub = false;
+        }
+
+        return Task.CompletedTask;
+    }
 
     private RenderFragment RenderMovementsTable(IReadOnlyList<CopyMirrorEvent> movements, string maxHeight = "320px") => __builder =>
     {

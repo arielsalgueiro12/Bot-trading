@@ -20,6 +20,8 @@ public interface IBinanceTradeExecutionService
     Task<TradeFillResult?> MarketSellAsync(string symbol, decimal quantity, Guid? botId = null, CancellationToken ct = default);
     /// <summary>True si el simbolo existe y esta TRADING en Spot del entorno activo (Sandbox/Prod).</summary>
     Task<bool> IsSpotSymbolTradableAsync(string symbol, CancellationToken ct = default);
+    /// <summary>Ultimo precio Spot para evaluar PnL de timeout.</summary>
+    Task<decimal> GetLastPriceAsync(string symbol, CancellationToken ct = default);
 }
 
 public sealed class TradeFillResult
@@ -62,6 +64,35 @@ public sealed class BinanceTradeExecutionService(
         var baseUrl = settingsService.ResolveMarketBaseUrl(settings);
         var filters = await GetExchangeInfoAsync(baseUrl, symbol.Trim().ToUpperInvariant(), ct);
         return filters is not null;
+    }
+
+    public async Task<decimal> GetLastPriceAsync(string symbol, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(symbol))
+        {
+            return 0m;
+        }
+
+        try
+        {
+            var settings = await settingsService.GetActiveSettingsAsync();
+            var baseUrl = settingsService.ResolveMarketBaseUrl(settings);
+            var sym = symbol.Trim().ToUpperInvariant();
+            using var request = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/api/v3/ticker/price?symbol={sym}");
+            var response = await SendWithRateLimitRetryAsync(request, ct);
+            if (!response.IsSuccessStatusCode)
+            {
+                return 0m;
+            }
+
+            var body = await response.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(body);
+            return Parse(doc.RootElement.GetProperty("price").GetString());
+        }
+        catch
+        {
+            return 0m;
+        }
     }
 
     public async Task<bool> IsRealTradingEnabledAsync(CancellationToken ct = default)

@@ -28,6 +28,7 @@ public sealed class CopyMirrorHostedService(
                 {
                     using var scope = scopeFactory.CreateScope();
                     await mirrorService.PollOnceAsync(scope.ServiceProvider, stoppingToken);
+                    await mirrorService.TryAutoCloseExpiredAsync(scope.ServiceProvider, stoppingToken);
                     delayMs = mirrorService.GetRecommendedDelayMs();
                 }
             }

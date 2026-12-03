@@ -15,6 +15,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
     public DbSet<MarketCandle> MarketCandles => Set<MarketCandle>();
     public DbSet<CopyMirrorPersistedSession> CopyMirrorSessions => Set<CopyMirrorPersistedSession>();
     public DbSet<CopyMirrorPersistedEvent> CopyMirrorEvents => Set<CopyMirrorPersistedEvent>();
+    public DbSet<CopyMirrorHubSettings> CopyMirrorHubSettings => Set<CopyMirrorHubSettings>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -168,8 +169,14 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             entity.Property(x => x.LeadPortfolioId).HasMaxLength(40);
             entity.Property(x => x.LeadNickname).HasMaxLength(120);
             entity.Property(x => x.QuotePerTradeUsdt).HasColumnType("decimal(18,2)");
-            entity.Property(x => x.OpenPositionsJson).HasMaxLength(4000);
+            entity.Property(x => x.OpenPositionsJson).HasColumnType("text");
             entity.HasIndex(x => x.Enabled);
+        });
+
+        modelBuilder.Entity<CopyMirrorHubSettings>(entity =>
+        {
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.QuotePerTradeUsdt).HasColumnType("decimal(18,2)");
         });
 
         modelBuilder.Entity<CopyMirrorPersistedEvent>(entity =>

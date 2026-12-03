@@ -637,6 +637,20 @@ using (var scope = app.Services.CreateScope())
         await db.Database.ExecuteSqlRawAsync("""
             ALTER TABLE "CopyMirrorEvents" ADD COLUMN IF NOT EXISTS "PnlResult" varchar(16) NULL;
             """);
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE TABLE IF NOT EXISTS "CopyMirrorHubSettings"(
+                "Id" integer PRIMARY KEY,
+                "PoolSlots" integer NOT NULL DEFAULT 3,
+                "QuotePerTradeUsdt" numeric(18,2) NOT NULL DEFAULT 30,
+                "MaxHoldHours" integer NOT NULL DEFAULT 8,
+                "UpdatedAtUtc" timestamp with time zone NOT NULL DEFAULT NOW()
+            );
+            """);
+        await db.Database.ExecuteSqlRawAsync("""
+            INSERT INTO "CopyMirrorHubSettings" ("Id", "PoolSlots", "QuotePerTradeUsdt", "MaxHoldHours", "UpdatedAtUtc")
+            VALUES (1, 3, 30, 8, NOW())
+            ON CONFLICT ("Id") DO NOTHING;
+            """);
     }
 
     if (db.Database.IsSqlite())
@@ -716,6 +730,28 @@ using (var scope = app.Services.CreateScope())
             catch (SqliteException ex) when (ex.Message.Contains("duplicate column", StringComparison.OrdinalIgnoreCase))
             {
             }
+        }
+
+        try
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """
+                CREATE TABLE IF NOT EXISTS CopyMirrorHubSettings(
+                    Id INTEGER PRIMARY KEY,
+                    PoolSlots INTEGER NOT NULL DEFAULT 3,
+                    QuotePerTradeUsdt REAL NOT NULL DEFAULT 30,
+                    MaxHoldHours INTEGER NOT NULL DEFAULT 8,
+                    UpdatedAtUtc TEXT NOT NULL
+                );
+                """);
+            await db.Database.ExecuteSqlRawAsync(
+                """
+                INSERT OR IGNORE INTO CopyMirrorHubSettings (Id, PoolSlots, QuotePerTradeUsdt, MaxHoldHours, UpdatedAtUtc)
+                VALUES (1, 3, 30, 8, datetime('now'));
+                """);
+        }
+        catch (SqliteException)
+        {
         }
     }
 
@@ -942,6 +978,24 @@ app.MapPost("/api/copy-mirror/stop", (
     }
 
     return Results.Ok(mirror.GetStatus());
+});
+
+app.MapGet("/api/copy-mirror/hub", (TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror) =>
+    Results.Ok(mirror.GetHubConfig()));
+
+app.MapPost("/api/copy-mirror/hub", (
+    TradingBots.App.Services.CopyMirror.CopyMirrorHubConfig request,
+    TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror) =>
+{
+    try
+    {
+        mirror.UpdateHubConfig(request);
+        return Results.Ok(mirror.GetStatus());
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
 });
 
 app.MapGet("/api/market/overview", async (string? symbols, IBinanceMarketService marketService) =>
