@@ -964,11 +964,30 @@ public sealed class CopyMirrorService(
             ? (int)Math.Max(0, (detectUtc - DateTimeOffset.FromUnixTimeMilliseconds(order.OrderTimeMs).UtcDateTime).TotalMilliseconds)
             : (int?)null;
 
-        var leadAction = string.Equals(order.Side, "BUY", StringComparison.OrdinalIgnoreCase) ? "BUY"
-            : string.Equals(order.Side, "SELL", StringComparison.OrdinalIgnoreCase) ? "SELL"
-            : order.Side;
+        // Acción semántica (abrir/cerrar), no el side crudo de Binance:
+        // BUY+SHORT = cerrar short → VENTA; SELL+SHORT = abrir short → COMPRA.
+        if (!TryMapLeadIntent(order, settings, out var intent, out var skipReason))
+        {
+            var rawAction = string.Equals(order.Side, "BUY", StringComparison.OrdinalIgnoreCase) ? "BUY"
+                : string.Equals(order.Side, "SELL", StringComparison.OrdinalIgnoreCase) ? "SELL"
+                : order.Side;
+            PushHubEvent(session, "detected",
+                $"[{DisplayName(session)}] LEAD {order.Side} {order.PositionSide} {order.Symbol} " +
+                $"qty={Fmt(order.ExecutedQty)} @ {Fmt(order.AvgPrice)} (sin mapear)",
+                order.Symbol, rawAction, "lead", order.ExecutedQty, order.AvgPrice, null,
+                order.OrderTimeMs, detectDelayMs);
+            PushHubEvent(session, "info",
+                $"[{DisplayName(session)}] {order.Symbol} omitido ({skipReason}).",
+                order.Symbol, rawAction, "lead", order.ExecutedQty, order.AvgPrice, null,
+                order.OrderTimeMs, detectDelayMs);
+            return;
+        }
+
+        var leadAction = intent.IsOpen ? "BUY" : "SELL";
+        var leadVerb = intent.IsOpen ? "OPEN" : "CLOSE";
         PushHubEvent(session, "detected",
-            $"[{DisplayName(session)}] LEAD {leadAction} {order.PositionSide} {order.Symbol} qty={Fmt(order.ExecutedQty)} @ {Fmt(order.AvgPrice)}",
+            $"[{DisplayName(session)}] LEAD {leadVerb} {intent.PositionSide} {order.Symbol} " +
+            $"qty={Fmt(order.ExecutedQty)} @ {Fmt(order.AvgPrice)}",
             order.Symbol, leadAction, "lead", order.ExecutedQty, order.AvgPrice, null,
             order.OrderTimeMs, detectDelayMs);
 
@@ -979,15 +998,6 @@ public sealed class CopyMirrorService(
             PushHubEvent(session, "info",
                 $"[{DisplayName(session)}] IGNORADA orden antigua {order.Symbol} " +
                 $"(lag {(detectDelayMs.Value / 1000):0}s > 15min).",
-                order.Symbol, leadAction, "lead", order.ExecutedQty, order.AvgPrice, null,
-                order.OrderTimeMs, detectDelayMs);
-            return;
-        }
-
-        if (!TryMapLeadIntent(order, settings, out var intent, out var skipReason))
-        {
-            PushHubEvent(session, "info",
-                $"[{DisplayName(session)}] {order.Symbol} omitido ({skipReason}).",
                 order.Symbol, leadAction, "lead", order.ExecutedQty, order.AvgPrice, null,
                 order.OrderTimeMs, detectDelayMs);
             return;

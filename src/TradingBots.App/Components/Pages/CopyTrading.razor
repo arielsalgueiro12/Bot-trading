@@ -996,7 +996,7 @@
                         <td class="text-nowrap">@mv.Utc.ToString("yyyy-MM-dd HH:mm:ss")</td>
                         <td class="small">@(string.IsNullOrWhiteSpace(mv.LeadNickname) ? ShortId(mv.LeadPortfolioId ?? "") : mv.LeadNickname)</td>
                         <td>
-                            <span class="badge @(ActionBadgeClass(mv.Action))">@(mv.Action ?? mv.Kind)</span>
+                            <span class="badge @(ActionBadgeClass(mv.Action))">@ActionLabel(mv.Action)</span>
                         </td>
                         <td class="small">@(mv.Mode ?? mv.Kind)</td>
                         <td>@(mv.Symbol ?? "—")</td>
@@ -1103,10 +1103,18 @@
 
     private static string ActionBadgeClass(string? action) => action switch
     {
-        "BUY" => "text-bg-success",
-        "SELL" => "text-bg-danger",
+        "BUY" or "OPEN" => "text-bg-success",
+        "SELL" or "CLOSE" => "text-bg-danger",
         "SKIP" => "text-bg-secondary",
         _ => "text-bg-dark"
+    };
+
+    /// <summary>BUY/SELL semánticos (abrir/cerrar), no el side crudo de Binance.</summary>
+    private static string ActionLabel(string? action) => action switch
+    {
+        "BUY" or "OPEN" => "COMPRA",
+        "SELL" or "CLOSE" => "VENTA",
+        _ => action ?? "—"
     };
 
     private static string PnlBadgeClass(string? result) => result switch
