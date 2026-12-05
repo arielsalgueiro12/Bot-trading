@@ -167,6 +167,16 @@ public sealed class CopyMirrorEvent
         Kind is "dryrun" or "executed" or "detected" or "skipped" or "error";
 }
 
+/// <summary>Agregado de cierres con PnL (desde DB / cache).</summary>
+public sealed class CopyMirrorTradeStats
+{
+    public string? LeadPortfolioId { get; init; }
+    public int ClosedCount { get; init; }
+    public decimal RealizedPnlUsdt { get; init; }
+    public decimal FeesUsdt { get; init; }
+    public int OpenCount { get; init; }
+}
+
 /// <summary>Estado de un mirror individual (un lead).</summary>
 public sealed class CopyMirrorSessionStatus
 {
@@ -184,6 +194,10 @@ public sealed class CopyMirrorSessionStatus
     public int RecommendedDelayMs { get; init; }
     public IReadOnlyDictionary<string, decimal> OpenSpotQty { get; init; } =
         new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
+    /// <summary>PnL neto de cierres persistidos de este lead (no solo ventana UI).</summary>
+    public decimal RealizedPnlUsdt { get; init; }
+    public decimal RealizedFeesUsdt { get; init; }
+    public int ClosedWithPnlCount { get; init; }
 }
 
 /// <summary>Hub multi-mirror: varios leads a la vez.</summary>
@@ -219,4 +233,8 @@ public sealed class CopyMirrorStatus
     public int PoolSlotsFree { get; init; }
     public IReadOnlyList<CopyMirrorPoolSlotStatus> PoolSlots { get; init; } = [];
     public IReadOnlyList<CopyMirrorPoolLotStatus> PoolLots { get; init; } = [];
+    /// <summary>PnL hub de todos los cierres persistidos (no solo movimientos recientes).</summary>
+    public decimal RealizedPnlUsdt { get; init; }
+    public decimal RealizedFeesUsdt { get; init; }
+    public int ClosedWithPnlCount { get; init; }
 }

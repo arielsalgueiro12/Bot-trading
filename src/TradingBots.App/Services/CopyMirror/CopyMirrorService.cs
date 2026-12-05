@@ -17,8 +17,10 @@ public interface ICopyMirrorService
     void Stop(string leadPortfolioId);
     int GetRecommendedDelayMs();
     Task RestorePersistedSessionsAsync(CancellationToken ct = default);
-    /// <summary>Traza persistida (memoria + DB). Filtra por lead opcional.</summary>
+    /// <summary>Traza persistida. Con leadId lee DB (todas las ops); sin lead usa cache caliente.</summary>
     IReadOnlyList<CopyMirrorEvent> GetEvents(string? leadPortfolioId = null, int take = 300);
+    /// <summary>PnL/fees/cierres agregados desde DB (sobrevive ventanas UI y redeploys).</summary>
+    CopyMirrorTradeStats GetTradeStats(string? leadPortfolioId = null);
     Task<IReadOnlyList<CopyLeadSummary>> GetLeaderboardAsync(
         string dataType = "PNL",
         string nickname = "",
@@ -39,7 +41,19 @@ public sealed class CopyMirrorService(
     private readonly Dictionary<string, MirrorSession> _sessions = new(StringComparer.Ordinal);
     private readonly ConcurrentQueue<CopyMirrorEvent> _hubEvents = new();
     private readonly List<CopyMirrorEvent> _eventCache = [];
-    private const int EventCacheMax = 2500;
+    private const int EventCacheMax = 20000;
+    private const int DbEventsMaxTake = 10000;
+    private readonly ConcurrentDictionary<string, LeadTradeAccum> _pnlByLead = new(StringComparer.Ordinal);
+    private LeadTradeAccum _pnlHub = new();
+    private readonly object _pnlGate = new();
+    private readonly ConcurrentDictionary<string, (DateTime LoadedUtc, List<CopyMirrorEvent> Events)> _leadDbCache = new(StringComparer.Ordinal);
+
+    private sealed class LeadTradeAccum
+    {
+        public int ClosedWithPnl;
+        public decimal RealizedPnlUsdt;
+        public decimal FeesUsdt;
+    }
     private CopyLeadBoardResult? _spotBoardCache;
     private DateTime _spotBoardCacheUtc = DateTime.MinValue;
     private static readonly TimeSpan SpotBoardCacheTtl = TimeSpan.FromMinutes(12);
@@ -129,7 +143,10 @@ public sealed class CopyMirrorService(
                 PoolSlotsBusy = busy,
                 PoolSlotsFree = Math.Max(0, total - busy),
                 PoolSlots = slotStates,
-                PoolLots = lots
+                PoolLots = lots,
+                RealizedPnlUsdt = _pnlHub.RealizedPnlUsdt,
+                RealizedFeesUsdt = _pnlHub.FeesUsdt,
+                ClosedWithPnlCount = _pnlHub.ClosedWithPnl
             };
         }
     }
@@ -199,7 +216,41 @@ public sealed class CopyMirrorService(
 
     public IReadOnlyList<CopyMirrorEvent> GetEvents(string? leadPortfolioId = null, int take = 300)
     {
-        return SnapshotEvents(leadPortfolioId, take);
+        take = Math.Clamp(take, 1, DbEventsMaxTake);
+        if (!string.IsNullOrWhiteSpace(leadPortfolioId))
+        {
+            return GetLeadEventsFromDbCached(leadPortfolioId.Trim(), take);
+        }
+
+        return SnapshotEvents(null, Math.Min(take, EventCacheMax));
+    }
+
+    public CopyMirrorTradeStats GetTradeStats(string? leadPortfolioId = null)
+    {
+        if (!string.IsNullOrWhiteSpace(leadPortfolioId))
+        {
+            var id = leadPortfolioId.Trim();
+            if (_pnlByLead.TryGetValue(id, out var acc))
+            {
+                return new CopyMirrorTradeStats
+                {
+                    LeadPortfolioId = id,
+                    ClosedCount = acc.ClosedWithPnl,
+                    RealizedPnlUsdt = acc.RealizedPnlUsdt,
+                    FeesUsdt = acc.FeesUsdt
+                };
+            }
+
+            // Lead sin cache (detenido): leer agregado de DB.
+            return LoadTradeStatsFromDb(id);
+        }
+
+        return new CopyMirrorTradeStats
+        {
+            ClosedCount = _pnlHub.ClosedWithPnl,
+            RealizedPnlUsdt = _pnlHub.RealizedPnlUsdt,
+            FeesUsdt = _pnlHub.FeesUsdt
+        };
     }
 
     private IReadOnlyList<CopyMirrorEvent> SnapshotEvents(string? leadPortfolioId, int take)
@@ -217,6 +268,90 @@ public sealed class CopyMirrorService(
             return q.Take(take).ToList();
         }
     }
+
+    private IReadOnlyList<CopyMirrorEvent> GetLeadEventsFromDbCached(string leadPortfolioId, int take)
+    {
+        if (_leadDbCache.TryGetValue(leadPortfolioId, out var hit) &&
+            (DateTime.UtcNow - hit.LoadedUtc).TotalSeconds < 3 &&
+            hit.Events.Count > 0)
+        {
+            return hit.Events.Take(take).ToList();
+        }
+
+        try
+        {
+            using var scope = scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var rows = db.CopyMirrorEvents
+                .AsNoTracking()
+                .Where(x => x.LeadPortfolioId == leadPortfolioId)
+                .OrderByDescending(x => x.Utc)
+                .ThenByDescending(x => x.Id)
+                .Take(Math.Clamp(take, 1, DbEventsMaxTake))
+                .ToList();
+            var mapped = rows.Select(MapPersistedEvent).ToList();
+            _leadDbCache[leadPortfolioId] = (DateTime.UtcNow, mapped);
+            return mapped;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "CopyMirror GetEvents DB fail lead={Lead}; fallback cache", leadPortfolioId);
+            return SnapshotEvents(leadPortfolioId, Math.Min(take, EventCacheMax));
+        }
+    }
+
+    private CopyMirrorTradeStats LoadTradeStatsFromDb(string leadPortfolioId)
+    {
+        try
+        {
+            using var scope = scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var closes = db.CopyMirrorEvents
+                .AsNoTracking()
+                .Where(x =>
+                    x.LeadPortfolioId == leadPortfolioId &&
+                    x.Action == "SELL" &&
+                    x.Kind == "executed" &&
+                    x.RealizedPnlUsdt != null)
+                .Select(x => new { x.RealizedPnlUsdt, x.FeesUsdt })
+                .ToList();
+            return new CopyMirrorTradeStats
+            {
+                LeadPortfolioId = leadPortfolioId,
+                ClosedCount = closes.Count,
+                RealizedPnlUsdt = closes.Sum(x => x.RealizedPnlUsdt ?? 0m),
+                FeesUsdt = closes.Sum(x => x.FeesUsdt ?? 0m)
+            };
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "CopyMirror GetTradeStats DB fail lead={Lead}", leadPortfolioId);
+            return new CopyMirrorTradeStats { LeadPortfolioId = leadPortfolioId };
+        }
+    }
+
+    private static CopyMirrorEvent MapPersistedEvent(CopyMirrorPersistedEvent r) =>
+        new()
+        {
+            Utc = r.Utc,
+            Kind = r.Kind,
+            Message = r.Message,
+            LeadPortfolioId = r.LeadPortfolioId,
+            LeadNickname = r.LeadNickname,
+            Symbol = r.Symbol,
+            Action = r.Action,
+            Mode = r.Mode,
+            Qty = r.Qty,
+            Price = r.Price,
+            QuoteUsdt = r.QuoteUsdt,
+            LeadOrderTimeMs = r.LeadOrderTimeMs,
+            DetectDelayMs = r.DetectDelayMs,
+            ExecDelayMs = r.ExecDelayMs,
+            RealizedPnlUsdt = r.RealizedPnlUsdt,
+            FeesUsdt = r.FeesUsdt,
+            FeeIsEstimated = r.FeeIsEstimated,
+            PnlResult = r.PnlResult
+        };
 
     public void UpdateSettings(CopyMirrorSettings settings)
     {
@@ -1722,6 +1857,7 @@ public sealed class CopyMirrorService(
             open[$"FUT-S:{kv.Key}"] = kv.Value;
         }
 
+        _pnlByLead.TryGetValue(s.Settings.LeadPortfolioId, out var pnl);
         return new CopyMirrorSessionStatus
         {
             Settings = CloneSettings(s.Settings),
@@ -1736,7 +1872,10 @@ public sealed class CopyMirrorService(
             LastPollMs = s.LastPollMs,
             FailStreak = s.FailStreak,
             RecommendedDelayMs = ComputeSessionDelay(s),
-            OpenSpotQty = open
+            OpenSpotQty = open,
+            RealizedPnlUsdt = pnl?.RealizedPnlUsdt ?? 0m,
+            RealizedFeesUsdt = pnl?.FeesUsdt ?? 0m,
+            ClosedWithPnlCount = pnl?.ClosedWithPnl ?? 0
         };
     }
 
@@ -1822,6 +1961,87 @@ public sealed class CopyMirrorService(
                 _eventCache.RemoveRange(EventCacheMax, _eventCache.Count - EventCacheMax);
             }
         }
+
+        ApplyPnlAccum(ev);
+        if (!string.IsNullOrWhiteSpace(ev.LeadPortfolioId))
+        {
+            _leadDbCache.TryRemove(ev.LeadPortfolioId, out _);
+        }
+    }
+
+    private void ApplyPnlAccum(CopyMirrorEvent ev)
+    {
+        if (ev.Kind != "executed" ||
+            !string.Equals(ev.Action, "SELL", StringComparison.OrdinalIgnoreCase) ||
+            ev.RealizedPnlUsdt is null)
+        {
+            return;
+        }
+
+        var pnl = ev.RealizedPnlUsdt.Value;
+        var fees = ev.FeesUsdt ?? 0m;
+        lock (_pnlGate)
+        {
+            _pnlHub.ClosedWithPnl++;
+            _pnlHub.RealizedPnlUsdt += pnl;
+            _pnlHub.FeesUsdt += fees;
+        }
+
+        if (string.IsNullOrWhiteSpace(ev.LeadPortfolioId))
+        {
+            return;
+        }
+
+        var acc = _pnlByLead.GetOrAdd(ev.LeadPortfolioId, _ => new LeadTradeAccum());
+        lock (_pnlGate)
+        {
+            acc.ClosedWithPnl++;
+            acc.RealizedPnlUsdt += pnl;
+            acc.FeesUsdt += fees;
+        }
+    }
+
+    private void RebuildPnlAccumFromEvents(IEnumerable<CopyMirrorEvent> events)
+    {
+        var hub = new LeadTradeAccum();
+        var byLead = new Dictionary<string, LeadTradeAccum>(StringComparer.Ordinal);
+        foreach (var ev in events)
+        {
+            if (ev.Kind != "executed" ||
+                !string.Equals(ev.Action, "SELL", StringComparison.OrdinalIgnoreCase) ||
+                ev.RealizedPnlUsdt is null)
+            {
+                continue;
+            }
+
+            hub.ClosedWithPnl++;
+            hub.RealizedPnlUsdt += ev.RealizedPnlUsdt.Value;
+            hub.FeesUsdt += ev.FeesUsdt ?? 0m;
+            if (string.IsNullOrWhiteSpace(ev.LeadPortfolioId))
+            {
+                continue;
+            }
+
+            if (!byLead.TryGetValue(ev.LeadPortfolioId, out var acc))
+            {
+                acc = new LeadTradeAccum();
+                byLead[ev.LeadPortfolioId] = acc;
+            }
+
+            acc.ClosedWithPnl++;
+            acc.RealizedPnlUsdt += ev.RealizedPnlUsdt.Value;
+            acc.FeesUsdt += ev.FeesUsdt ?? 0m;
+        }
+
+        lock (_pnlGate)
+        {
+            _pnlHub = hub;
+            _pnlByLead.Clear();
+            foreach (var kv in byLead)
+            {
+                _pnlByLead[kv.Key] = kv.Value;
+            }
+        }
     }
 
     private async Task PersistEventAsync(CopyMirrorEvent ev)
@@ -1855,7 +2075,8 @@ public sealed class CopyMirrorService(
         }
         catch (Exception ex)
         {
-            logger.LogDebug(ex, "CopyMirror persist event failed");
+            logger.LogWarning(ex, "CopyMirror persist event failed kind={Kind} action={Action} symbol={Symbol}",
+                ev.Kind, ev.Action, ev.Symbol);
         }
     }
 
@@ -1872,27 +2093,22 @@ public sealed class CopyMirrorService(
                 .Take(EventCacheMax)
                 .ToListAsync(ct);
 
-            var mapped = rows.Select(r => new CopyMirrorEvent
+            var mapped = rows.Select(MapPersistedEvent).ToList();
+
+            // Agregado PnL desde TODOS los cierres en DB (no solo la ventana de cache).
+            var pnlRows = await db.CopyMirrorEvents
+                .AsNoTracking()
+                .Where(x => x.Action == "SELL" && x.Kind == "executed" && x.RealizedPnlUsdt != null)
+                .Select(x => new { x.LeadPortfolioId, x.RealizedPnlUsdt, x.FeesUsdt })
+                .ToListAsync(ct);
+            RebuildPnlAccumFromEvents(pnlRows.Select(r => new CopyMirrorEvent
             {
-                Utc = r.Utc,
-                Kind = r.Kind,
-                Message = r.Message,
+                Kind = "executed",
+                Action = "SELL",
                 LeadPortfolioId = r.LeadPortfolioId,
-                LeadNickname = r.LeadNickname,
-                Symbol = r.Symbol,
-                Action = r.Action,
-                Mode = r.Mode,
-                Qty = r.Qty,
-                Price = r.Price,
-                QuoteUsdt = r.QuoteUsdt,
-                LeadOrderTimeMs = r.LeadOrderTimeMs,
-                DetectDelayMs = r.DetectDelayMs,
-                ExecDelayMs = r.ExecDelayMs,
                 RealizedPnlUsdt = r.RealizedPnlUsdt,
-                FeesUsdt = r.FeesUsdt,
-                FeeIsEstimated = r.FeeIsEstimated,
-                PnlResult = r.PnlResult
-            }).ToList();
+                FeesUsdt = r.FeesUsdt
+            }));
 
             lock (_eventGate)
             {
@@ -1900,7 +2116,6 @@ public sealed class CopyMirrorService(
                 _eventCache.AddRange(mapped);
             }
 
-            // Recargar cola en orden cronologico (viejo→nuevo) para Reverse() UI.
             while (_hubEvents.TryDequeue(out _))
             {
             }
@@ -1910,7 +2125,9 @@ public sealed class CopyMirrorService(
                 _hubEvents.Enqueue(ev);
             }
 
-            logger.LogInformation("CopyMirror loaded {Count} persisted event(s).", mapped.Count);
+            logger.LogInformation(
+                "CopyMirror loaded {Count} persisted event(s); closedWithPnl={Closed} pnl={Pnl:0.####}",
+                mapped.Count, _pnlHub.ClosedWithPnl, _pnlHub.RealizedPnlUsdt);
         }
         catch (Exception ex)
         {

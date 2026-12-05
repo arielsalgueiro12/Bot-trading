@@ -368,6 +368,7 @@
                         <th>Warm-up</th>
                         <th>Poll</th>
                         <th class="text-end">Buy/Sell/Skip</th>
+                        <th class="text-end">PnL</th>
                         <th></th>
                     </tr>
                     </thead>
@@ -397,6 +398,9 @@
                             <td>@(s.WarmingUp ? "si" : "no")</td>
                             <td class="small">@(s.LastPollUtc?.ToString("HH:mm:ss") ?? "—")</td>
                             <td class="text-end">@s.MirroredBuys / @s.MirroredSells / @s.Skipped</td>
+                            <td class="text-end @(s.RealizedPnlUsdt >= 0 ? "text-success" : "text-danger")">
+                                @(s.RealizedPnlUsdt >= 0 ? "+" : "")@s.RealizedPnlUsdt.ToString("0.##")
+                            </td>
                             <td class="text-end" @onclick:stopPropagation="true">
                                 <button class="btn btn-sm btn-outline-primary me-1" type="button"
                                         @onclick="() => OpenMirrorDetail(s.Settings.LeadPortfolioId)">
@@ -417,14 +421,14 @@
 </div>
 
 @{
-    var hubEvents = Mirror.GetEvents(null, 400);
+    var hubStats = Mirror.GetTradeStats(null);
+    var hubEvents = Mirror.GetEvents(null, 800);
     var hubMovements = hubEvents
         .Where(e => e.IsMovement && e.Action is "BUY" or "SELL")
-        .Take(120)
+        .Take(200)
         .ToList();
-    var hubClosed = hubMovements.Where(e => e.Action == "SELL" && e.RealizedPnlUsdt is not null).ToList();
-    var hubPnl = hubClosed.Sum(e => e.RealizedPnlUsdt!.Value);
-    var hubFees = hubClosed.Where(e => e.FeesUsdt is not null).Sum(e => e.FeesUsdt!.Value);
+    var hubPnl = hubStats.RealizedPnlUsdt;
+    var hubFees = hubStats.FeesUsdt;
 }
 <div class="row g-3 mb-4">
     <div class="col-md-4">
@@ -436,16 +440,13 @@
                 <div><strong>Ultimo poll:</strong> @(st.LastPollUtc?.ToString("HH:mm:ss") ?? "—")</div>
                 <div><strong>Delay poll:</strong> @st.RecommendedDelayMs ms @(st.FailStreak > 0 ? $"(backoff fail={st.FailStreak})" : "")</div>
                 <div><strong>Vistos / buy / sell:</strong> @st.SeenOrders / @st.MirroredBuys / @st.MirroredSells</div>
-                @if (hubClosed.Count > 0)
-                {
-                    <div class="mt-2">
-                        <strong>PnL cerrado:</strong>
-                        <span class="@(hubPnl >= 0 ? "text-success" : "text-danger")">
-                            @(hubPnl >= 0 ? "+" : "")@hubPnl.ToString("0.####") USDT
-                        </span>
-                        <span class="text-muted"> · fees @hubFees.ToString("0.####")</span>
-                    </div>
-                }
+                <div class="mt-2">
+                    <strong>PnL cerrado:</strong>
+                    <span class="@(hubPnl >= 0 ? "text-success" : "text-danger")">
+                        @(hubPnl >= 0 ? "+" : "")@hubPnl.ToString("0.####") USDT
+                    </span>
+                    <span class="text-muted"> · fees @hubFees.ToString("0.####") · @hubStats.ClosedCount cierre(s)</span>
+                </div>
                 @if (st.OpenSpotQty.Count > 0)
                 {
                     <div class="mt-2"><strong>Posiciones:</strong>
@@ -491,14 +492,13 @@
 {
     var selectedSession = st.Sessions.FirstOrDefault(x =>
         string.Equals(x.Settings.LeadPortfolioId, _selectedLeadId, StringComparison.Ordinal));
-    var modalEvents = Mirror.GetEvents(_selectedLeadId, 500);
+    var leadStats = Mirror.GetTradeStats(_selectedLeadId);
+    var modalEvents = Mirror.GetEvents(_selectedLeadId, 5000);
     var modalMovements = modalEvents
         .Where(e => e.IsMovement && e.Action is "BUY" or "SELL")
-        .Take(200)
         .ToList();
-    var modalClosed = modalMovements.Where(e => e.Action == "SELL" && e.RealizedPnlUsdt is not null).ToList();
-    var modalPnl = modalClosed.Sum(e => e.RealizedPnlUsdt!.Value);
-    var modalFees = modalClosed.Where(e => e.FeesUsdt is not null).Sum(e => e.FeesUsdt!.Value);
+    var modalPnl = leadStats.RealizedPnlUsdt;
+    var modalFees = leadStats.FeesUsdt;
     var titleName = selectedSession is null
         ? ShortId(_selectedLeadId)
         : (string.IsNullOrWhiteSpace(selectedSession.Settings.LeadNickname)
@@ -524,12 +524,12 @@
                             Este mirror ya no esta activo. Se muestra la traza persistida del lead.
                         </div>
                     }
-                    else
-                    {
-                        <div class="row g-3 mb-3">
-                            <div class="col-md-6">
-                                <div class="border rounded p-3 small h-100">
-                                    <div class="fw-semibold mb-2">Configuracion</div>
+                    <div class="row g-3 mb-3">
+                        <div class="col-md-6">
+                            <div class="border rounded p-3 small h-100">
+                                <div class="fw-semibold mb-2">Configuracion</div>
+                                @if (selectedSession is not null)
+                                {
                                     <div><strong>Modo:</strong> @(selectedSession.Settings.DryRun ? "dry-run" : "LIVE")</div>
                                     <div><strong>Venue:</strong> @VenueLabel(selectedSession.Settings.VenueMode) x@(selectedSession.Settings.FuturesLeverage) @(selectedSession.Settings.LongOnly ? "L" : "L/S")</div>
                                     <div><strong>USDT/trade:</strong> @selectedSession.Settings.QuotePerTradeUsdt.ToString("0.##") · max open @selectedSession.Settings.MaxOpenPositions</div>
@@ -539,45 +539,45 @@
                                     {
                                         <div class="text-danger mt-1">@selectedSession.LastError</div>
                                     }
-                                </div>
-                            </div>
-                            <div class="col-md-6">
-                                <div class="border rounded p-3 small h-100">
-                                    <div class="fw-semibold mb-2">Resultado</div>
-                                    <div><strong>Vistos / buy / sell:</strong> @selectedSession.SeenOrders / @selectedSession.MirroredBuys / @selectedSession.MirroredSells</div>
-                                    @if (modalClosed.Count > 0)
-                                    {
-                                        <div class="mt-1">
-                                            <strong>PnL cerrado:</strong>
-                                            <span class="@(modalPnl >= 0 ? "text-success" : "text-danger")">
-                                                @(modalPnl >= 0 ? "+" : "")@modalPnl.ToString("0.####") USDT
-                                            </span>
-                                            <span class="text-muted"> · fees @modalFees.ToString("0.####") · @modalClosed.Count cierre(s)</span>
-                                        </div>
-                                    }
-                                    else
-                                    {
-                                        <div class="text-muted mt-1">Aun no hay cierres con PnL calculado.</div>
-                                    }
-                                    @if (selectedSession.OpenSpotQty.Count > 0)
-                                    {
-                                        <div class="mt-2"><strong>Posiciones abiertas:</strong>
-                                            @foreach (var kv in selectedSession.OpenSpotQty)
-                                            {
-                                                <div>@kv.Key: @kv.Value.ToString("0.######")</div>
-                                            }
-                                        </div>
-                                    }
-                                    else
-                                    {
-                                        <div class="text-muted mt-2">Sin posiciones abiertas en este mirror.</div>
-                                    }
-                                </div>
+                                }
+                                else
+                                {
+                                    <div class="text-muted">Mirror detenido · historial desde DB.</div>
+                                }
                             </div>
                         </div>
-                    }
+                        <div class="col-md-6">
+                            <div class="border rounded p-3 small h-100">
+                                <div class="fw-semibold mb-2">Resultado</div>
+                                @if (selectedSession is not null)
+                                {
+                                    <div><strong>Vistos / buy / sell:</strong> @selectedSession.SeenOrders / @selectedSession.MirroredBuys / @selectedSession.MirroredSells</div>
+                                }
+                                <div class="mt-1">
+                                    <strong>PnL cerrado:</strong>
+                                    <span class="@(modalPnl >= 0 ? "text-success" : "text-danger")">
+                                        @(modalPnl >= 0 ? "+" : "")@modalPnl.ToString("0.####") USDT
+                                    </span>
+                                    <span class="text-muted"> · fees @modalFees.ToString("0.####") · @leadStats.ClosedCount cierre(s)</span>
+                                </div>
+                                @if (selectedSession is not null && selectedSession.OpenSpotQty.Count > 0)
+                                {
+                                    <div class="mt-2"><strong>Posiciones abiertas:</strong>
+                                        @foreach (var kv in selectedSession.OpenSpotQty)
+                                        {
+                                            <div>@kv.Key: @kv.Value.ToString("0.######")</div>
+                                        }
+                                    </div>
+                                }
+                                else if (selectedSession is not null)
+                                {
+                                    <div class="text-muted mt-2">Sin posiciones abiertas en este mirror.</div>
+                                }
+                            </div>
+                        </div>
+                    </div>
 
-                    <div class="fw-semibold mb-2">Movimientos</div>
+                    <div class="fw-semibold mb-2">Movimientos (@modalMovements.Count)</div>
                     <div class="border rounded mb-3">
                         @if (modalMovements.Count == 0)
                         {
@@ -585,13 +585,13 @@
                         }
                         else
                         {
-                            @RenderMovementsTable(modalMovements, maxHeight: "360px")
+                            @RenderMovementsTable(modalMovements, maxHeight: "420px")
                         }
                     </div>
 
-                    <div class="fw-semibold mb-2">Traza completa</div>
+                    <div class="fw-semibold mb-2">Traza completa (@modalEvents.Count)</div>
                     <div class="border rounded">
-                        @RenderEventsTable(modalEvents.Take(400), maxHeight: "420px")
+                        @RenderEventsTable(modalEvents, maxHeight: "420px")
                     </div>
                 </div>
                 <div class="modal-footer">

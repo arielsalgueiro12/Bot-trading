@@ -952,6 +952,11 @@ app.MapGet("/api/copy-mirror/events", (
     int? take) =>
     Results.Ok(mirror.GetEvents(leadPortfolioId, take ?? 300)));
 
+app.MapGet("/api/copy-mirror/stats", (
+    TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror,
+    string? leadPortfolioId) =>
+    Results.Ok(mirror.GetTradeStats(leadPortfolioId)));
+
 app.MapPost("/api/copy-mirror/start", async (
     TradingBots.App.Services.CopyMirror.CopyMirrorSettings request,
     TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror,
