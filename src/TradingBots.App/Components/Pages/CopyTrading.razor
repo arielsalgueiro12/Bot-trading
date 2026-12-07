@@ -137,10 +137,14 @@
                                     <td class="text-end">@lead.Pnl.ToString("0")</td>
                                     <td class="text-end">@lead.Mdd.ToString("0.0")</td>
                                     <td class="text-end">@lead.CurrentCopyCount/@lead.MaxCopyCount</td>
-                                    <td class="text-end">
+                                    <td class="text-end text-nowrap">
                                         <button class="btn btn-sm btn-outline-primary" type="button"
                                                 @onclick="() => SelectLead(lead)">
                                             Usar
+                                        </button>
+                                        <button class="btn btn-sm btn-outline-secondary" type="button"
+                                                @onclick="() => AddLeadToWatchlist(lead)">
+                                            Watchlist
                                         </button>
                                     </td>
                                 </tr>
@@ -343,6 +347,107 @@
                     </tbody>
                 </table>
             </div>
+        }
+    </div>
+</div>
+
+@{
+    var rankings = Mirror.GetLeadRankings();
+}
+<div class="card mb-4">
+    <div class="card-header d-flex justify-content-between align-items-center gap-2 flex-wrap">
+        <span>Embudo / Watchlist (@rankings.Count)</span>
+        <button class="btn btn-sm btn-outline-warning" type="button" @onclick="RotateWorstAsync" disabled="@_rotating">
+            @(_rotating ? "Rotando..." : "Rotar peor (flat)")
+        </button>
+    </div>
+    <div class="card-body p-0">
+        @if (rankings.Count == 0)
+        {
+            <p class="text-muted small p-3 mb-0">
+                Watchlist vacia. En el ranking pulsa <strong>Watchlist</strong> para acumular candidatos;
+                luego <strong>Promover</strong> hacia la ventana activa (max @CopyMirrorStatus.MaxConcurrentMirrors).
+            </p>
+        }
+        else
+        {
+            <div class="table-responsive" style="max-height:360px;overflow:auto;">
+                <table class="table table-sm mb-0 align-middle">
+                    <thead>
+                    <tr>
+                        <th>Lead</th>
+                        <th>Estado</th>
+                        <th class="text-end">Pri</th>
+                        <th class="text-end">Cierres</th>
+                        <th class="text-end">PnL</th>
+                        <th class="text-end">Fees</th>
+                        <th class="text-end">Acciones</th>
+                    </tr>
+                    </thead>
+                    <tbody>
+                    @foreach (var r in rankings)
+                    {
+                        <tr class="@(r.IsActive ? "table-success" : null)">
+                            <td>
+                                <div class="fw-semibold">@(string.IsNullOrWhiteSpace(r.Nickname) ? ShortId(r.LeadPortfolioId) : r.Nickname)</div>
+                                <div class="text-muted small">@ShortId(r.LeadPortfolioId)</div>
+                            </td>
+                            <td class="small">
+                                @if (r.IsActive)
+                                {
+                                    <span class="badge text-bg-success">Activo</span>
+                                    @if (r.HasOpenPositions)
+                                    {
+                                        <span class="badge text-bg-warning">Abiertas</span>
+                                    }
+                                }
+                                else if (r.InWatchlist)
+                                {
+                                    <span class="badge text-bg-secondary">Watchlist</span>
+                                }
+                                else
+                                {
+                                    <span class="badge text-bg-dark">Hist</span>
+                                }
+                            </td>
+                            <td class="text-end">@r.Priority</td>
+                            <td class="text-end">@r.ClosedCount</td>
+                            <td class="text-end @(r.RealizedPnlUsdt >= 0 ? "text-success" : "text-danger")">
+                                @(r.RealizedPnlUsdt >= 0 ? "+" : "")@r.RealizedPnlUsdt.ToString("0.##")
+                            </td>
+                            <td class="text-end">@r.FeesUsdt.ToString("0.##")</td>
+                            <td class="text-end text-nowrap">
+                                @if (!r.IsActive && r.InWatchlist)
+                                {
+                                    <button class="btn btn-sm btn-outline-primary" type="button"
+                                            @onclick="() => PromoteLeadAsync(r.LeadPortfolioId, r.Nickname)">
+                                        Promover
+                                    </button>
+                                }
+                                @if (r.IsActive && !r.HasOpenPositions)
+                                {
+                                    <button class="btn btn-sm btn-outline-warning" type="button"
+                                            @onclick="() => DemoteLeadAsync(r.LeadPortfolioId)">
+                                        Demotear
+                                    </button>
+                                }
+                                @if (r.InWatchlist && !r.IsActive)
+                                {
+                                    <button class="btn btn-sm btn-outline-danger" type="button"
+                                            @onclick="() => RemoveWatchlistAsync(r.LeadPortfolioId)">
+                                        Quitar
+                                    </button>
+                                }
+                            </td>
+                        </tr>
+                    }
+                    </tbody>
+                </table>
+            </div>
+            <p class="small text-muted mb-0 p-2">
+                Embudo: lista grande en watchlist → ventana activa max @CopyMirrorStatus.MaxConcurrentMirrors.
+                Rotar solo demotea leads <strong>flat</strong> con peor PnL y promueve el siguiente por prioridad.
+            </p>
         }
     </div>
 </div>
@@ -636,6 +741,7 @@
     private bool _loadingBoard;
     private bool _starting;
     private bool _savingHub;
+    private bool _rotating;
     private string? _error;
     private string? _info;
     private string? _boardNote;
@@ -787,6 +893,111 @@
             $"Venue={VenueLabel(_form.VenueMode)} L/S. Pulsa Añadir / iniciar.";
     }
 
+    private void AddLeadToWatchlist(CopyLeadSummary lead)
+    {
+        _error = null;
+        try
+        {
+            Mirror.AddToWatchlist(lead.LeadPortfolioId, lead.Nickname);
+            _info = $"Watchlist + {lead.Nickname} ({ShortId(lead.LeadPortfolioId)}).";
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+    }
+
+    private Task PromoteLeadAsync(string leadPortfolioId, string nickname)
+    {
+        _error = null;
+        try
+        {
+            var hub = Mirror.GetHubConfig();
+            Mirror.PromoteFromWatchlist(leadPortfolioId, new CopyMirrorSettings
+            {
+                DryRun = _form.DryRun,
+                LongOnly = _form.LongOnly,
+                VenueMode = _form.VenueMode,
+                FuturesLeverage = Math.Clamp(_form.FuturesLeverage <= 0 ? 1 : _form.FuturesLeverage, 1, 5),
+                LeadPortfolioId = leadPortfolioId,
+                LeadNickname = nickname,
+                QuotePerTradeUsdt = hub.QuotePerTradeUsdt,
+                MaxOpenPositions = hub.PoolSlots,
+                PollIntervalMs = Math.Clamp(_form.PollIntervalMs <= 0 ? 3500 : _form.PollIntervalMs, 2500, 30_000)
+            });
+            _info = $"Promovido {ShortId(leadPortfolioId)} a mirror activo.";
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private Task DemoteLeadAsync(string leadPortfolioId)
+    {
+        _error = null;
+        try
+        {
+            Mirror.DemoteLead(leadPortfolioId);
+            _info = $"Demoteado {ShortId(leadPortfolioId)} (sigue en watchlist si estaba).";
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private Task RemoveWatchlistAsync(string leadPortfolioId)
+    {
+        _error = null;
+        try
+        {
+            Mirror.RemoveFromWatchlist(leadPortfolioId);
+            _info = $"Quitado de watchlist: {ShortId(leadPortfolioId)}.";
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+
+        return Task.CompletedTask;
+    }
+
+    private Task RotateWorstAsync()
+    {
+        _rotating = true;
+        _error = null;
+        try
+        {
+            var hub = Mirror.GetHubConfig();
+            var result = Mirror.RotateWorst(1, new CopyMirrorSettings
+            {
+                DryRun = _form.DryRun,
+                LongOnly = _form.LongOnly,
+                VenueMode = _form.VenueMode,
+                FuturesLeverage = Math.Clamp(_form.FuturesLeverage <= 0 ? 1 : _form.FuturesLeverage, 1, 5),
+                QuotePerTradeUsdt = hub.QuotePerTradeUsdt,
+                MaxOpenPositions = hub.PoolSlots,
+                PollIntervalMs = Math.Clamp(_form.PollIntervalMs <= 0 ? 3500 : _form.PollIntervalMs, 2500, 30_000)
+            });
+            _info = result.Message;
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _rotating = false;
+        }
+
+        return Task.CompletedTask;
+    }
+
     private bool Selected(CopyLeadSummary lead) =>
         string.Equals(_form.LeadPortfolioId, lead.LeadPortfolioId, StringComparison.Ordinal);
 
@@ -814,6 +1025,8 @@
             _form.MaxOpenPositions = maxOpen;
             _form.PollIntervalMs = poll;
 
+            var leadId = _form.LeadPortfolioId.Trim();
+            Mirror.AddToWatchlist(leadId, _form.LeadNickname);
             Mirror.UpdateSettings(new CopyMirrorSettings
             {
                 Enabled = true,
@@ -821,7 +1034,7 @@
                 LongOnly = _form.LongOnly,
                 VenueMode = _form.VenueMode,
                 FuturesLeverage = lev,
-                LeadPortfolioId = _form.LeadPortfolioId.Trim(),
+                LeadPortfolioId = leadId,
                 LeadNickname = _form.LeadNickname,
                 QuotePerTradeUsdt = quote,
                 MaxOpenPositions = maxOpen,

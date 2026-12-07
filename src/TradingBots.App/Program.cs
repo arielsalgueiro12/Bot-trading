@@ -655,6 +655,20 @@ using (var scope = app.Services.CreateScope())
             VALUES (1, 3, 30, '', 8, NOW())
             ON CONFLICT ("Id") DO NOTHING;
             """);
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE TABLE IF NOT EXISTS "CopyMirrorWatchlist"(
+                "LeadPortfolioId" varchar(40) PRIMARY KEY,
+                "Nickname" varchar(120) NOT NULL DEFAULT '',
+                "Notes" varchar(500) NOT NULL DEFAULT '',
+                "Priority" integer NOT NULL DEFAULT 100,
+                "CreatedAtUtc" timestamp with time zone NOT NULL DEFAULT NOW(),
+                "UpdatedAtUtc" timestamp with time zone NOT NULL DEFAULT NOW()
+            );
+            """);
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE INDEX IF NOT EXISTS "IX_CopyMirrorWatchlist_Priority"
+            ON "CopyMirrorWatchlist"("Priority");
+            """);
     }
 
     if (db.Database.IsSqlite())
@@ -765,6 +779,24 @@ using (var scope = app.Services.CreateScope())
                 """ALTER TABLE CopyMirrorHubSettings ADD COLUMN SlotsJson TEXT NOT NULL DEFAULT '';""");
         }
         catch (SqliteException ex) when (ex.Message.Contains("duplicate column", StringComparison.OrdinalIgnoreCase))
+        {
+        }
+
+        try
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """
+                CREATE TABLE IF NOT EXISTS CopyMirrorWatchlist(
+                    LeadPortfolioId TEXT PRIMARY KEY,
+                    Nickname TEXT NOT NULL DEFAULT '',
+                    Notes TEXT NOT NULL DEFAULT '',
+                    Priority INTEGER NOT NULL DEFAULT 100,
+                    CreatedAtUtc TEXT NOT NULL,
+                    UpdatedAtUtc TEXT NOT NULL
+                );
+                """);
+        }
+        catch (SqliteException)
         {
         }
     }
@@ -956,6 +988,97 @@ app.MapGet("/api/copy-mirror/stats", (
     TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror,
     string? leadPortfolioId) =>
     Results.Ok(mirror.GetTradeStats(leadPortfolioId)));
+
+app.MapGet("/api/copy-mirror/watchlist", (TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror) =>
+    Results.Ok(mirror.GetWatchlist()));
+
+app.MapPost("/api/copy-mirror/watchlist", (
+    TradingBots.App.Services.CopyMirror.CopyMirrorWatchlistItem request,
+    TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror) =>
+{
+    try
+    {
+        mirror.AddToWatchlist(request.LeadPortfolioId, request.Nickname, request.Notes, request.Priority);
+        return Results.Ok(mirror.GetWatchlist());
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+app.MapDelete("/api/copy-mirror/watchlist/{leadPortfolioId}", (
+    string leadPortfolioId,
+    TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror) =>
+{
+    mirror.RemoveFromWatchlist(leadPortfolioId);
+    return Results.Ok(mirror.GetWatchlist());
+});
+
+app.MapPost("/api/copy-mirror/watchlist/{leadPortfolioId}/priority", (
+    string leadPortfolioId,
+    int priority,
+    TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror) =>
+{
+    try
+    {
+        mirror.SetWatchlistPriority(leadPortfolioId, priority);
+        return Results.Ok(mirror.GetWatchlist());
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+app.MapGet("/api/copy-mirror/rankings", (TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror) =>
+    Results.Ok(mirror.GetLeadRankings()));
+
+app.MapPost("/api/copy-mirror/promote", (
+    TradingBots.App.Services.CopyMirror.CopyMirrorSettings request,
+    TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror) =>
+{
+    try
+    {
+        mirror.PromoteFromWatchlist(request.LeadPortfolioId, request);
+        return Results.Ok(mirror.GetStatus());
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+app.MapPost("/api/copy-mirror/demote", (
+    string leadPortfolioId,
+    TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror) =>
+{
+    try
+    {
+        mirror.DemoteLead(leadPortfolioId);
+        return Results.Ok(mirror.GetStatus());
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
+app.MapPost("/api/copy-mirror/rotate", (
+    TradingBots.App.Services.CopyMirror.CopyMirrorSettings? request,
+    TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror,
+    int? count) =>
+{
+    try
+    {
+        var result = mirror.RotateWorst(count ?? 1, request);
+        return Results.Ok(new { result, status = mirror.GetStatus(), rankings = mirror.GetLeadRankings() });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
 
 app.MapPost("/api/copy-mirror/start", async (
     TradingBots.App.Services.CopyMirror.CopyMirrorSettings request,

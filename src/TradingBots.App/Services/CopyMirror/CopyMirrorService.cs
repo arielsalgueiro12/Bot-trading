@@ -21,6 +21,14 @@ public interface ICopyMirrorService
     IReadOnlyList<CopyMirrorEvent> GetEvents(string? leadPortfolioId = null, int take = 300);
     /// <summary>PnL/fees/cierres agregados desde DB (sobrevive ventanas UI y redeploys).</summary>
     CopyMirrorTradeStats GetTradeStats(string? leadPortfolioId = null);
+    IReadOnlyList<CopyMirrorWatchlistItem> GetWatchlist();
+    void AddToWatchlist(string leadPortfolioId, string? nickname = null, string? notes = null, int? priority = null);
+    void RemoveFromWatchlist(string leadPortfolioId);
+    void SetWatchlistPriority(string leadPortfolioId, int priority);
+    IReadOnlyList<CopyMirrorLeadRanking> GetLeadRankings();
+    void PromoteFromWatchlist(string leadPortfolioId, CopyMirrorSettings template);
+    void DemoteLead(string leadPortfolioId);
+    CopyMirrorRotateResult RotateWorst(int count = 1, CopyMirrorSettings? promoteTemplate = null);
     Task<IReadOnlyList<CopyLeadSummary>> GetLeaderboardAsync(
         string dataType = "PNL",
         string nickname = "",
@@ -252,6 +260,364 @@ public sealed class CopyMirrorService(
             FeesUsdt = _pnlHub.FeesUsdt
         };
     }
+
+    public IReadOnlyList<CopyMirrorWatchlistItem> GetWatchlist()
+    {
+        try
+        {
+            using var scope = scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            return db.CopyMirrorWatchlist
+                .AsNoTracking()
+                .OrderBy(x => x.Priority)
+                .ThenBy(x => x.CreatedAtUtc)
+                .Select(x => new CopyMirrorWatchlistItem
+                {
+                    LeadPortfolioId = x.LeadPortfolioId,
+                    Nickname = x.Nickname,
+                    Notes = x.Notes,
+                    Priority = x.Priority,
+                    CreatedAtUtc = x.CreatedAtUtc,
+                    UpdatedAtUtc = x.UpdatedAtUtc
+                })
+                .ToList();
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "CopyMirror GetWatchlist failed");
+            return [];
+        }
+    }
+
+    public void AddToWatchlist(string leadPortfolioId, string? nickname = null, string? notes = null, int? priority = null)
+    {
+        var id = NormalizeLeadId(leadPortfolioId);
+        using var scope = scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var row = db.CopyMirrorWatchlist.FirstOrDefault(x => x.LeadPortfolioId == id);
+        var now = DateTime.UtcNow;
+        if (row is null)
+        {
+            var maxPri = db.CopyMirrorWatchlist.Select(x => (int?)x.Priority).Max() ?? 0;
+            row = new CopyMirrorWatchlistEntry
+            {
+                LeadPortfolioId = id,
+                Nickname = Trunc(nickname ?? string.Empty, 120),
+                Notes = Trunc(notes ?? string.Empty, 500),
+                Priority = priority ?? (maxPri + 10),
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now
+            };
+            db.CopyMirrorWatchlist.Add(row);
+        }
+        else
+        {
+            if (!string.IsNullOrWhiteSpace(nickname))
+            {
+                row.Nickname = Trunc(nickname, 120);
+            }
+
+            if (notes is not null)
+            {
+                row.Notes = Trunc(notes, 500);
+            }
+
+            if (priority is not null)
+            {
+                row.Priority = priority.Value;
+            }
+
+            row.UpdatedAtUtc = now;
+        }
+
+        db.SaveChanges();
+        PushHubEventStandalone("info", $"Watchlist + {ShortLead(id)} ({row.Nickname}).");
+    }
+
+    public void RemoveFromWatchlist(string leadPortfolioId)
+    {
+        var id = NormalizeLeadId(leadPortfolioId);
+        using var scope = scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var row = db.CopyMirrorWatchlist.FirstOrDefault(x => x.LeadPortfolioId == id);
+        if (row is null)
+        {
+            return;
+        }
+
+        db.CopyMirrorWatchlist.Remove(row);
+        db.SaveChanges();
+        PushHubEventStandalone("info", $"Watchlist - {ShortLead(id)}.");
+    }
+
+    public void SetWatchlistPriority(string leadPortfolioId, int priority)
+    {
+        var id = NormalizeLeadId(leadPortfolioId);
+        using var scope = scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var row = db.CopyMirrorWatchlist.FirstOrDefault(x => x.LeadPortfolioId == id)
+                  ?? throw new InvalidOperationException("Lead no esta en watchlist.");
+        row.Priority = priority;
+        row.UpdatedAtUtc = DateTime.UtcNow;
+        db.SaveChanges();
+    }
+
+    public IReadOnlyList<CopyMirrorLeadRanking> GetLeadRankings()
+    {
+        var watch = GetWatchlist();
+        Dictionary<string, MirrorSession> sessions;
+        lock (_gate)
+        {
+            sessions = _sessions
+                .Where(kv => kv.Value.Settings.Enabled)
+                .ToDictionary(kv => kv.Key, kv => kv.Value, StringComparer.Ordinal);
+        }
+
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var w in watch)
+        {
+            ids.Add(w.LeadPortfolioId);
+        }
+
+        foreach (var id in sessions.Keys)
+        {
+            ids.Add(id);
+        }
+
+        foreach (var id in _pnlByLead.Keys)
+        {
+            ids.Add(id);
+        }
+
+        var watchById = watch.ToDictionary(x => x.LeadPortfolioId, StringComparer.Ordinal);
+        var list = new List<CopyMirrorLeadRanking>();
+        foreach (var id in ids)
+        {
+            watchById.TryGetValue(id, out var w);
+            sessions.TryGetValue(id, out var session);
+            var stats = GetTradeStats(id);
+            var nick = !string.IsNullOrWhiteSpace(w?.Nickname)
+                ? w!.Nickname
+                : session?.Settings.LeadNickname ?? string.Empty;
+            var hasOpen = session is not null && CountOpenPositions(session) > 0;
+            list.Add(new CopyMirrorLeadRanking
+            {
+                LeadPortfolioId = id,
+                Nickname = nick,
+                InWatchlist = w is not null,
+                IsActive = session is not null,
+                HasOpenPositions = hasOpen,
+                Priority = w?.Priority ?? 9999,
+                ClosedCount = stats.ClosedCount,
+                RealizedPnlUsdt = stats.RealizedPnlUsdt,
+                FeesUsdt = stats.FeesUsdt,
+                Score = stats.RealizedPnlUsdt
+            });
+        }
+
+        return list
+            .OrderByDescending(x => x.IsActive)
+            .ThenByDescending(x => x.Score)
+            .ThenByDescending(x => x.ClosedCount)
+            .ThenBy(x => x.Priority)
+            .ToList();
+    }
+
+    public void PromoteFromWatchlist(string leadPortfolioId, CopyMirrorSettings template)
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        var id = NormalizeLeadId(leadPortfolioId);
+        var watch = GetWatchlist().FirstOrDefault(x => x.LeadPortfolioId == id)
+                    ?? throw new InvalidOperationException("Lead no esta en watchlist. Añadelo antes de promover.");
+
+        lock (_gate)
+        {
+            if (_sessions.TryGetValue(id, out var existing) && existing.Settings.Enabled)
+            {
+                throw new InvalidOperationException("Ese lead ya esta activo.");
+            }
+        }
+
+        UpdateSettings(new CopyMirrorSettings
+        {
+            Enabled = true,
+            DryRun = template.DryRun,
+            LongOnly = template.LongOnly,
+            VenueMode = template.VenueMode,
+            FuturesLeverage = template.FuturesLeverage,
+            LeadPortfolioId = id,
+            LeadNickname = string.IsNullOrWhiteSpace(template.LeadNickname) ? watch.Nickname : template.LeadNickname,
+            QuotePerTradeUsdt = template.QuotePerTradeUsdt,
+            MaxOpenPositions = template.MaxOpenPositions,
+            PollIntervalMs = template.PollIntervalMs
+        });
+    }
+
+    public void DemoteLead(string leadPortfolioId)
+    {
+        var id = NormalizeLeadId(leadPortfolioId);
+        lock (_gate)
+        {
+            if (!_sessions.TryGetValue(id, out var session) || !session.Settings.Enabled)
+            {
+                throw new InvalidOperationException("Ese lead no esta activo.");
+            }
+
+            if (CountOpenPositions(session) > 0)
+            {
+                throw new InvalidOperationException(
+                    "No se puede demotear: el lead tiene posiciones abiertas. Cierra o espera flat.");
+            }
+        }
+
+        Stop(id);
+    }
+
+    public CopyMirrorRotateResult RotateWorst(int count = 1, CopyMirrorSettings? promoteTemplate = null)
+    {
+        count = Math.Clamp(count, 1, 3);
+        var demoted = new List<string>();
+        var promoted = new List<string>();
+
+        var rankings = GetLeadRankings();
+        var flatWorst = rankings
+            .Where(x => x.IsActive && !x.HasOpenPositions && (x.ClosedCount >= 1 || x.RealizedPnlUsdt < 0m))
+            .OrderBy(x => x.Score)
+            .ThenBy(x => x.ClosedCount)
+            .Take(count)
+            .ToList();
+
+        if (flatWorst.Count == 0)
+        {
+            return new CopyMirrorRotateResult
+            {
+                Message = "Nada que rotar: no hay activos flat con muestra/PnL malo."
+            };
+        }
+
+        var template = promoteTemplate ?? new CopyMirrorSettings
+        {
+            DryRun = false,
+            LongOnly = false,
+            VenueMode = CopyMirrorVenueMode.Auto,
+            FuturesLeverage = 1,
+            PollIntervalMs = 3500
+        };
+
+        var candidates = GetWatchlist()
+            .Where(w => rankings.All(r => r.LeadPortfolioId != w.LeadPortfolioId || !r.IsActive))
+            .OrderBy(w => w.Priority)
+            .ThenBy(w => w.CreatedAtUtc)
+            .ToList();
+
+        var candIdx = 0;
+        foreach (var worst in flatWorst)
+        {
+            try
+            {
+                DemoteLead(worst.LeadPortfolioId);
+                demoted.Add(worst.LeadPortfolioId);
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(ex, "Rotate demote failed {Lead}", worst.LeadPortfolioId);
+                continue;
+            }
+
+            while (candIdx < candidates.Count)
+            {
+                var next = candidates[candIdx++];
+                try
+                {
+                    PromoteFromWatchlist(next.LeadPortfolioId, new CopyMirrorSettings
+                    {
+                        DryRun = template.DryRun,
+                        LongOnly = template.LongOnly,
+                        VenueMode = template.VenueMode,
+                        FuturesLeverage = template.FuturesLeverage,
+                        LeadPortfolioId = next.LeadPortfolioId,
+                        LeadNickname = next.Nickname,
+                        PollIntervalMs = template.PollIntervalMs
+                    });
+                    promoted.Add(next.LeadPortfolioId);
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Rotate promote failed {Lead}", next.LeadPortfolioId);
+                }
+            }
+        }
+
+        var msg =
+            demoted.Count == 0
+                ? "Rotacion sin cambios."
+                : $"Rotados {demoted.Count}: demote [{string.Join(",", demoted.Select(ShortLead))}] " +
+                  $"promote [{string.Join(",", promoted.Select(ShortLead))}].";
+        PushHubEventStandalone("info", msg);
+        return new CopyMirrorRotateResult
+        {
+            DemotedLeadIds = demoted,
+            PromotedLeadIds = promoted,
+            Message = msg
+        };
+    }
+
+    private async Task SeedWatchlistFromActiveAsync(
+        AppDbContext db,
+        List<CopyMirrorPersistedSession> activeRows,
+        CancellationToken ct)
+    {
+        try
+        {
+            if (await db.CopyMirrorWatchlist.AnyAsync(ct))
+            {
+                return;
+            }
+
+            if (activeRows.Count == 0)
+            {
+                return;
+            }
+
+            var pri = 10;
+            var now = DateTime.UtcNow;
+            foreach (var row in activeRows)
+            {
+                db.CopyMirrorWatchlist.Add(new CopyMirrorWatchlistEntry
+                {
+                    LeadPortfolioId = row.LeadPortfolioId,
+                    Nickname = Trunc(row.LeadNickname, 120),
+                    Notes = "seed activo",
+                    Priority = pri,
+                    CreatedAtUtc = now,
+                    UpdatedAtUtc = now
+                });
+                pri += 10;
+            }
+
+            await db.SaveChangesAsync(ct);
+            logger.LogInformation("CopyMirror watchlist seeded with {Count} active lead(s).", activeRows.Count);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "CopyMirror seed watchlist failed");
+        }
+    }
+
+    private static string NormalizeLeadId(string leadPortfolioId)
+    {
+        var id = new string((leadPortfolioId ?? string.Empty).Where(char.IsDigit).ToArray());
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            throw new ArgumentException("LeadPortfolioId numerico requerido.");
+        }
+
+        return id;
+    }
+
+    private static string ShortLead(string id) =>
+        id.Length <= 10 ? id : id[..6] + "…" + id[^4..];
 
     private IReadOnlyList<CopyMirrorEvent> SnapshotEvents(string? leadPortfolioId, int take)
     {
@@ -517,6 +883,7 @@ public sealed class CopyMirrorService(
             }
 
             await LoadPersistedEventsAsync(ct);
+            await SeedWatchlistFromActiveAsync(db, rows, ct);
 
             if (rows.Count > 0)
             {

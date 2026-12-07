@@ -177,6 +177,40 @@ public sealed class CopyMirrorTradeStats
     public int OpenCount { get; init; }
 }
 
+/// <summary>Entrada de watchlist expuesta a UI/API.</summary>
+public sealed class CopyMirrorWatchlistItem
+{
+    public string LeadPortfolioId { get; set; } = string.Empty;
+    public string Nickname { get; set; } = string.Empty;
+    public string Notes { get; set; } = string.Empty;
+    public int Priority { get; set; }
+    public DateTime CreatedAtUtc { get; set; }
+    public DateTime UpdatedAtUtc { get; set; }
+}
+
+/// <summary>Ranking del embudo: watchlist + activos + PnL de copy.</summary>
+public sealed class CopyMirrorLeadRanking
+{
+    public string LeadPortfolioId { get; init; } = string.Empty;
+    public string Nickname { get; init; } = string.Empty;
+    public bool InWatchlist { get; init; }
+    public bool IsActive { get; init; }
+    public bool HasOpenPositions { get; init; }
+    public int Priority { get; init; }
+    public int ClosedCount { get; init; }
+    public decimal RealizedPnlUsdt { get; init; }
+    public decimal FeesUsdt { get; init; }
+    /// <summary>Score = PnL neto; desempate por más cierres en el sort.</summary>
+    public decimal Score { get; init; }
+}
+
+public sealed class CopyMirrorRotateResult
+{
+    public IReadOnlyList<string> DemotedLeadIds { get; init; } = [];
+    public IReadOnlyList<string> PromotedLeadIds { get; init; } = [];
+    public string Message { get; init; } = string.Empty;
+}
+
 /// <summary>Estado de un mirror individual (un lead).</summary>
 public sealed class CopyMirrorSessionStatus
 {
@@ -203,7 +237,7 @@ public sealed class CopyMirrorSessionStatus
 /// <summary>Hub multi-mirror: varios leads a la vez.</summary>
 public sealed class CopyMirrorStatus
 {
-    public const int MaxConcurrentMirrors = 5;
+    public const int MaxConcurrentMirrors = 6;
 
     public int ActiveCount { get; init; }
     public int MaxConcurrent { get; init; } = MaxConcurrentMirrors;
