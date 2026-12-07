@@ -267,7 +267,7 @@
                     var slot = _hub.Slots[idx];
                     var live = st.PoolSlots.FirstOrDefault(s => s.Id == slot.Id);
                     var busy = live?.Busy == true;
-                    <tr class="@(busy ? "table-warning" : null)">
+                    <tr class="@(busy ? "tb-row-busy" : null)">
                         <td class="small text-muted">@(idx + 1)</td>
                         <td style="max-width:8rem">
                             <input class="form-control form-control-sm" type="number" min="20" step="1"
@@ -387,7 +387,7 @@
                     <tbody>
                     @foreach (var r in rankings)
                     {
-                        <tr class="@(r.IsActive ? "table-success" : null)">
+                        <tr class="@(r.IsActive ? "tb-row-active" : null)">
                             <td>
                                 <div class="fw-semibold">@(string.IsNullOrWhiteSpace(r.Nickname) ? ShortId(r.LeadPortfolioId) : r.Nickname)</div>
                                 <div class="text-muted small">@ShortId(r.LeadPortfolioId)</div>
@@ -395,19 +395,19 @@
                             <td class="small">
                                 @if (r.IsActive)
                                 {
-                                    <span class="badge text-bg-success">Activo</span>
+                                    <span class="badge tb-badge-ok">Activo</span>
                                     @if (r.HasOpenPositions)
                                     {
-                                        <span class="badge text-bg-warning">Abiertas</span>
+                                        <span class="badge tb-badge-warn">Abiertas</span>
                                     }
                                 }
                                 else if (r.InWatchlist)
                                 {
-                                    <span class="badge text-bg-secondary">Watchlist</span>
+                                    <span class="badge tb-badge-muted">Watchlist</span>
                                 }
                                 else
                                 {
-                                    <span class="badge text-bg-dark">Hist</span>
+                                    <span class="badge tb-badge-muted">Hist</span>
                                 }
                             </td>
                             <td class="text-end">@r.Priority</td>

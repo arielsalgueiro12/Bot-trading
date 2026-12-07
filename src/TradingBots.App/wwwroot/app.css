@@ -249,6 +249,51 @@ body {
     border-color: var(--tb-border);
 }
 
+/* Filas de estado sin fondos Bootstrap claros (ilegibles en dark). */
+.tb-main .table > tbody > tr.tb-row-active > * {
+    --bs-table-bg: rgba(46, 160, 100, 0.18);
+    --bs-table-color: var(--tb-text);
+    --bs-table-accent-bg: rgba(46, 160, 100, 0.18);
+    background-color: rgba(46, 160, 100, 0.18) !important;
+    color: var(--tb-text) !important;
+    box-shadow: inset 3px 0 0 #3dd68c;
+}
+
+.tb-main .table > tbody > tr.tb-row-busy > * {
+    --bs-table-bg: rgba(210, 153, 34, 0.16);
+    --bs-table-color: var(--tb-text);
+    --bs-table-accent-bg: rgba(210, 153, 34, 0.16);
+    background-color: rgba(210, 153, 34, 0.16) !important;
+    color: var(--tb-text) !important;
+    box-shadow: inset 3px 0 0 #e3b341;
+}
+
+.tb-main .tb-badge-ok {
+    background: rgba(46, 160, 100, 0.28);
+    color: #b6f0d0;
+    border: 1px solid rgba(61, 214, 140, 0.45);
+}
+
+.tb-main .tb-badge-warn {
+    background: rgba(210, 153, 34, 0.28);
+    color: #f5d78a;
+    border: 1px solid rgba(227, 179, 65, 0.45);
+}
+
+.tb-main .tb-badge-muted {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--tb-text-muted);
+    border: 1px solid var(--tb-border);
+}
+
+.tb-main .table .text-success {
+    color: #3dd68c !important;
+}
+
+.tb-main .table .text-danger {
+    color: #ff7b72 !important;
+}
+
 .tb-main .table-striped > tbody > tr:nth-of-type(odd) > * {
     --bs-table-accent-bg: rgba(255, 255, 255, 0.04);
     color: var(--tb-text);
