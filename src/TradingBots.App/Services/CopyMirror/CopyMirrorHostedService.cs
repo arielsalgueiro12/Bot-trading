@@ -23,12 +23,18 @@ public sealed class CopyMirrorHostedService(
 
             try
             {
-                var status = mirrorService.GetStatus();
-                if (status.ActiveCount > 0)
+                if (mirrorService.HasWorkToPoll())
                 {
                     using var scope = scopeFactory.CreateScope();
-                    await mirrorService.PollOnceAsync(scope.ServiceProvider, stoppingToken);
-                    await mirrorService.TryAutoCloseExpiredAsync(scope.ServiceProvider, stoppingToken);
+                    var status = mirrorService.GetStatus();
+                    if (status.ActiveCount > 0)
+                    {
+                        await mirrorService.PollOnceAsync(scope.ServiceProvider, stoppingToken);
+                        await mirrorService.TryAutoCloseExpiredAsync(scope.ServiceProvider, stoppingToken);
+                    }
+
+                    // Watchlist: scorea ops del lead en paper (sin ejecutar).
+                    await mirrorService.PollWatchlistShadowsAsync(stoppingToken);
                     delayMs = mirrorService.GetRecommendedDelayMs();
                 }
             }

@@ -164,7 +164,7 @@ public sealed class CopyMirrorEvent
     public string? PnlResult { get; init; }
 
     public bool IsMovement =>
-        Kind is "dryrun" or "executed" or "detected" or "skipped" or "error";
+        Kind is "dryrun" or "executed" or "detected" or "skipped" or "error" or "shadow";
 }
 
 /// <summary>Agregado de cierres con PnL (desde DB / cache).</summary>
@@ -188,7 +188,7 @@ public sealed class CopyMirrorWatchlistItem
     public DateTime UpdatedAtUtc { get; set; }
 }
 
-/// <summary>Ranking del embudo: watchlist + activos + PnL de copy.</summary>
+/// <summary>Ranking del embudo: activos con PnL real; watchlist con PnL shadow (paper del lead).</summary>
 public sealed class CopyMirrorLeadRanking
 {
     public string LeadPortfolioId { get; init; } = string.Empty;
@@ -202,6 +202,8 @@ public sealed class CopyMirrorLeadRanking
     public decimal FeesUsdt { get; init; }
     /// <summary>Score = PnL neto; desempate por más cierres en el sort.</summary>
     public decimal Score { get; init; }
+    /// <summary>copy = PnL real ejecutado; shadow = paper al seguir al lead sin operar.</summary>
+    public string ScoreSource { get; init; } = "copy";
 }
 
 public sealed class CopyMirrorRotateResult

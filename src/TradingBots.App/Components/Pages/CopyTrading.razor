@@ -381,6 +381,7 @@
                         <th class="text-end">Cierres</th>
                         <th class="text-end">PnL</th>
                         <th class="text-end">Fees</th>
+                        <th>Fuente</th>
                         <th class="text-end">Acciones</th>
                     </tr>
                     </thead>
@@ -404,6 +405,10 @@
                                 else if (r.InWatchlist)
                                 {
                                     <span class="badge tb-badge-muted">Watchlist</span>
+                                    @if (r.HasOpenPositions)
+                                    {
+                                        <span class="badge tb-badge-warn">Shadow abierta</span>
+                                    }
                                 }
                                 else
                                 {
@@ -416,6 +421,9 @@
                                 @(r.RealizedPnlUsdt >= 0 ? "+" : "")@r.RealizedPnlUsdt.ToString("0.##")
                             </td>
                             <td class="text-end">@r.FeesUsdt.ToString("0.##")</td>
+                            <td class="small">
+                                @(r.ScoreSource == "shadow" ? "Shadow (lead)" : "Copy real")
+                            </td>
                             <td class="text-end text-nowrap">
                                 @if (!r.IsActive && r.InWatchlist)
                                 {
@@ -445,8 +453,9 @@
                 </table>
             </div>
             <p class="small text-muted mb-0 p-2">
-                Embudo: lista grande en watchlist → ventana activa max @CopyMirrorStatus.MaxConcurrentMirrors.
-                Rotar solo demotea leads <strong>flat</strong> con peor PnL y promueve el siguiente por prioridad.
+                Embudo: watchlist mide en <strong>shadow</strong> (paper) si las ops del lead serían +/− sin ejecutar;
+                al promover pasan a copy real (max @CopyMirrorStatus.MaxConcurrentMirrors).
+                Rotar demotea activos flat con peor PnL y promueve el mejor shadow de la watchlist.
             </p>
         }
     </div>
