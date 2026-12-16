@@ -14,21 +14,6 @@
     </div>
 }
 
-@if (_readiness is not null)
-{
-    <div class="card mb-3">
-        <div class="card-header">Estado operativo</div>
-        <div class="card-body">
-            <div><strong>App:</strong> @(_readiness.AppHealthy ? "OK" : "Error")</div>
-            <div><strong>Bots corriendo:</strong> @(_readiness.HasRunningBots ? "Si" : "No")</div>
-            <div><strong>Exchange configurado:</strong> @(_readiness.ExchangeConfigured ? "Si" : "No")</div>
-            <div><strong>Guardas Live:</strong> @(_readiness.LiveGuardsOk ? "OK" : "Pendiente")</div>
-            <div><strong>Live listo:</strong> @(_readiness.LiveReady ? "SI" : "NO")</div>
-            <div class="text-muted">@_readiness.Summary</div>
-        </div>
-    </div>
-}
-
 @* Modo publico: sin aviso de login.
 @if (!Auth.IsAuthenticated)
 {
@@ -192,7 +177,6 @@ else
     private bool _isError;
     private BinanceAccountSummary? _accountSummary;
     private BinanceFuturesAccountSummary? _futuresSummary;
-    private SystemReadinessView? _readiness;
     private BinanceHealthView? _health;
 
     protected override async Task OnInitializedAsync()
@@ -232,6 +216,11 @@ else
         try
         {
             await ReloadCore();
+        }
+        catch (Exception ex)
+        {
+            _isError = true;
+            _message = $"No se pudo cargar la configuracion: {ex.Message}";
         }
         finally
         {
@@ -279,7 +268,6 @@ else
             FuturesApiKey = current.FuturesApiKey,
             FuturesApiSecret = string.Empty
         };
-        _readiness = await client.GetFromJsonAsync<SystemReadinessView>("/api/system/readiness");
         if (Auth.IsAuthenticated)
         {
             await CheckHealthCore();
