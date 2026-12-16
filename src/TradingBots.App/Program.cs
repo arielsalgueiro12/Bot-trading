@@ -1011,6 +1011,12 @@ app.MapPost("/api/settings/binance/arm-live", async (LiveChecklistRequest reques
     }
 });
 
+app.MapGet("/health", () => Results.Ok(new
+{
+    status = "ok",
+    utc = DateTime.UtcNow
+}));
+
 app.MapRazorComponents<App>()
     .AddInteractiveServerRenderMode();
 
