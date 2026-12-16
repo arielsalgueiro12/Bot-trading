@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using System.Net;
 // Modo publico: JWT deshabilitado (descomentar para volver a exigir login en API).
 // using System.Text;
@@ -56,17 +56,6 @@ builder.Services.AddDbContext<AppDbContext>(options =>
         options.UseSqlServer(builder.Configuration.GetConnectionString("DefaultConnection"));
     }
 });
-builder.Services.AddHttpClient<IBinanceMarketService, BinanceMarketService>()
-    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
-    {
-        AutomaticDecompression = DecompressionMethods.All,
-        PooledConnectionLifetime = TimeSpan.FromMinutes(5)
-    })
-    .ConfigureHttpClient(client =>
-    {
-        client.Timeout = TimeSpan.FromSeconds(60);
-        client.DefaultRequestHeaders.UserAgent.ParseAdd("TradingBotsApp/1.0");
-    });
 builder.Services.AddHttpClient<IBinanceTradeExecutionService, BinanceTradeExecutionService>()
     .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
     {
@@ -89,31 +78,10 @@ builder.Services.AddHttpClient<IBinanceFuturesExecutionService, BinanceFuturesEx
         client.Timeout = TimeSpan.FromSeconds(60);
         client.DefaultRequestHeaders.UserAgent.ParseAdd("TradingBotsApp/1.0");
     });
-builder.Services.AddScoped<IBotService, BotService>();
 builder.Services.AddScoped<IAuthService, AuthService>();
 builder.Services.AddScoped<ClientAuthSession>();
 builder.Services.AddScoped<UiLoadingState>();
 builder.Services.AddScoped<IBinanceSettingsService, BinanceSettingsService>();
-builder.Services.AddSingleton<ITradeMlService, TradeMlService>();
-builder.Services.AddScoped<IMarketAdvisorService, MarketAdvisorService>();
-builder.Services.AddScoped<IAutoTraderService, AutoTraderService>();
-builder.Services.AddScoped<IBotSupervisorService, BotSupervisorService>();
-builder.Services.AddScoped<IPortfolioRiskService, PortfolioRiskService>();
-builder.Services.AddScoped<IControlAutotuneService, ControlAutotuneService>();
-builder.Services.AddScoped<IMarketHistoryService, MarketHistoryService>();
-builder.Services.AddScoped<IMarketStructureService, MarketStructureService>();
-builder.Services.AddScoped<IBacktestService, BacktestService>();
-builder.Services.AddSingleton<IBacktestGateService, BacktestGateService>();
-builder.Services.AddHostedService<BacktestGateHostedService>();
-builder.Services.AddScoped<IBotMaintenanceService, BotMaintenanceService>();
-builder.Services.AddSingleton<IStrategySignalProvider, MomentumStrategySignal>();
-builder.Services.AddSingleton<IStrategySignalProvider, PullbackStrategySignal>();
-builder.Services.AddSingleton<IStrategySignalProvider, PullbackHtfStrategySignal>();
-builder.Services.AddSingleton<IStrategySignalProvider, MeanReversionStrategySignal>();
-builder.Services.AddSingleton<IStrategySignalRegistry, StrategySignalRegistry>();
-builder.Services.AddSingleton<IRuntimeStatusService, RuntimeStatusService>();
-builder.Services.AddHostedService<BotExecutionBackgroundService>();
-builder.Services.AddHostedService<MarketHistoryBackgroundService>();
 builder.Services.AddHttpClient<TradingBots.App.Services.CopyMirror.IBinanceCopyTradingLeadClient, TradingBots.App.Services.CopyMirror.BinanceCopyTradingLeadClient>()
     .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
     {
@@ -801,56 +769,11 @@ using (var scope = app.Services.CreateScope())
         }
     }
 
-    // AutoPilot HTF: alinear perfil expectancy (SL/TP/parcial/trail) en bots sin posicion.
-    var nowBudgetAlign = DateTime.UtcNow;
-    var htfBudget = StrategyExitProfiles.HtfBudgetUsdt;
-    var htfQuote = StrategyExitProfiles.HtfQuotePerTradeUsdt;
-    var htfParams = StrategyExitProfiles.AutoPilotParams(StrategyType.PullbackHtf);
-    await db.Bots
-        .Where(b => b.IsAutoManaged &&
-                    b.StrategyType == StrategyType.PullbackHtf &&
-                    b.PositionQuantity <= 0m)
-        .ExecuteUpdateAsync(s => s
-            .SetProperty(b => b.BudgetUsdt, htfBudget)
-            .SetProperty(b => b.MaxPositionPerTradeUsdt, htfQuote)
-            .SetProperty(b => b.StopLossPercent, htfParams.Sl)
-            .SetProperty(b => b.TakeProfitPercent, htfParams.Tp)
-            .SetProperty(b => b.TakeProfit1Percent, StrategyExitProfiles.HtfTakeProfit1Percent)
-            .SetProperty(b => b.TakeProfit1SellPercent, StrategyExitProfiles.HtfTakeProfit1SellPercent)
-            .SetProperty(b => b.TakeProfit2Percent, htfParams.Tp)
-            .SetProperty(b => b.TrailingActivationPercent, htfParams.TrailAct)
-            .SetProperty(b => b.TrailingStopPercent, htfParams.TrailStop)
-            .SetProperty(b => b.MaxHoldingMinutes, htfParams.MaxHold)
-            .SetProperty(b => b.MaxDailyLossUsdt, StrategyExitProfiles.HtfMaxDailyLossUsdt)
-            .SetProperty(b => b.MaxConsecutiveLossTrades, StrategyExitProfiles.HtfMaxConsecutiveLosses)
-            .SetProperty(b => b.UpdatedAtUtc, nowBudgetAlign));
-
-    if (!await db.Bots.AnyAsync())
-    {
-        var seedStart = DateTime.UtcNow;
-        db.Bots.Add(new TradingBot
-        {
-            Name = "PullbackHtf-BTC",
-            BudgetUsdt = htfBudget,
-            MaxPositionPerTradeUsdt = htfQuote,
-            StopLossPercent = htfParams.Sl,
-            TakeProfitPercent = htfParams.Tp,
-            TakeProfit1Percent = StrategyExitProfiles.HtfTakeProfit1Percent,
-            TakeProfit1SellPercent = StrategyExitProfiles.HtfTakeProfit1SellPercent,
-            TakeProfit2Percent = htfParams.Tp,
-            TrailingActivationPercent = htfParams.TrailAct,
-            TrailingStopPercent = htfParams.TrailStop,
-            MaxHoldingMinutes = htfParams.MaxHold,
-            MaxDailyLossUsdt = StrategyExitProfiles.HtfMaxDailyLossUsdt,
-            MaxConsecutiveLossTrades = StrategyExitProfiles.HtfMaxConsecutiveLosses,
-            StrategyType = StrategyType.PullbackHtf,
-            IsAutoManaged = true,
-            Symbols = ["BTCUSDT"],
-            State = BotState.Stopped,
-            UpdatedAtUtc = seedStart
-        });
-        await db.SaveChangesAsync();
-    }
+    var stoppedAt = DateTime.UtcNow;
+    await db.Bots.ExecuteUpdateAsync(s => s
+        .SetProperty(b => b.State, BotState.Stopped)
+        .SetProperty(b => b.IsAutoManaged, false)
+        .SetProperty(b => b.UpdatedAtUtc, stoppedAt));
 
     if (!await db.BinanceSettings.AnyAsync())
     {
@@ -858,40 +781,17 @@ using (var scope = app.Services.CreateScope())
         {
             IsEnabled = false,
             Environment = BinanceEnvironment.Sandbox,
-            MaxAutoBots = StrategyExitProfiles.SafeLiveMaxAutoBots,
+            MaxAutoBots = 0,
             GlobalMaxDailyLossUsdt = StrategyExitProfiles.SafeLiveMaxDailyLossUsdt
         });
         await db.SaveChangesAsync();
     }
     else
     {
-        // Flota segura HTF: cap SafeLiveMaxAutoBots (5). MaxAutoBots=0 (halt viejo) se reabre. Un valor 1..5 se respeta.
-        await db.BinanceSettings
-            .Where(x => x.MaxAutoBots == 0 || x.MaxAutoBots > StrategyExitProfiles.SafeLiveMaxAutoBots)
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(x => x.MaxAutoBots, StrategyExitProfiles.SafeLiveMaxAutoBots)
-                .SetProperty(x => x.UpdatedAtUtc, DateTime.UtcNow));
-        await db.BinanceSettings
-            .Where(x => x.GlobalMaxDailyLossUsdt > StrategyExitProfiles.SafeLiveMaxDailyLossUsdt)
-            .ExecuteUpdateAsync(s => s
-                .SetProperty(x => x.GlobalMaxDailyLossUsdt, StrategyExitProfiles.SafeLiveMaxDailyLossUsdt)
-                .SetProperty(x => x.UpdatedAtUtc, DateTime.UtcNow));
+        await db.BinanceSettings.ExecuteUpdateAsync(s => s
+            .SetProperty(x => x.MaxAutoBots, 0)
+            .SetProperty(x => x.UpdatedAtUtc, DateTime.UtcNow));
     }
-}
-
-// Consolidacion de flota al arranque (cap running, poda detenidos sin trades recientes).
-try
-{
-    using var maintenanceScope = app.Services.CreateScope();
-    var maintenance = maintenanceScope.ServiceProvider.GetRequiredService<IBotMaintenanceService>();
-    var fleet = await maintenance.ConsolidateFleetAsync();
-    app.Logger.LogInformation(
-        "Fleet consolidate on startup: stopped={Stopped}, pruned={Pruned}, reactivated={Reactivated}, running={Running}, total={Total}",
-        fleet.StoppedInactiveBots, fleet.PrunedBots, fleet.ReactivatedBots, fleet.RunningBotsAfter, fleet.TotalBotsAfter);
-}
-catch (Exception ex)
-{
-    app.Logger.LogWarning(ex, "Fleet consolidate on startup failed (non-fatal).");
 }
 
 // Login API deshabilitado en modo publico (reactivar con JWT arriba).
@@ -900,80 +800,6 @@ catch (Exception ex)
 //     var result = authService.Login(request);
 //     return result is null ? Results.Unauthorized() : Results.Ok(result);
 // });
-
-app.MapGet("/api/bots", async (IBotService botService) => Results.Ok(await botService.GetBotsAsync()));
-
-app.MapGet("/api/bots/paged", async (int page, int pageSize, IBotService botService) =>
-    Results.Ok(await botService.GetBotsPageAsync(page, pageSize)));
-
-app.MapGet("/api/bots/{id:guid}", async (Guid id, IBotService botService) =>
-{
-    var bot = await botService.GetBotAsync(id);
-    return bot is null ? Results.NotFound() : Results.Ok(bot);
-});
-
-app.MapGet("/api/bots/{id:guid}/trades", async (Guid id, AppDbContext db) =>
-{
-    var exists = await db.Bots.AnyAsync(x => x.Id == id);
-    if (!exists)
-    {
-        return Results.NotFound();
-    }
-
-    var trades = await db.Trades
-        .Where(x => x.BotId == id)
-        .OrderByDescending(x => x.ExecutedAtUtc)
-        .ToListAsync();
-
-    return Results.Ok(trades);
-});
-
-app.MapPost("/api/bots", async (CreateOrUpdateBotRequest request, IBotService botService) =>
-{
-    var bot = await botService.CreateBotAsync(request);
-    return Results.Created($"/api/bots/{bot.Id}", bot);
-});
-
-app.MapPut("/api/bots/{id:guid}", async (Guid id, CreateOrUpdateBotRequest request, IBotService botService) =>
-{
-    var bot = await botService.UpdateBotAsync(id, request);
-    return bot is null ? Results.NotFound() : Results.Ok(bot);
-});
-
-app.MapPost("/api/bots/{id:guid}/start", async (Guid id, IBotService botService) =>
-{
-    var ok = await botService.SetBotStateAsync(id, BotState.Running);
-    return ok ? Results.Ok() : Results.NotFound();
-});
-
-app.MapPost("/api/bots/{id:guid}/stop", async (Guid id, IBotService botService) =>
-{
-    var ok = await botService.SetBotStateAsync(id, BotState.Stopped);
-    return ok ? Results.Ok() : Results.NotFound();
-});
-
-app.MapPost("/api/bots/{id:guid}/auto-block", async (Guid id, IBotService botService) =>
-{
-    var ok = await botService.SetAutoResumeBlockedAsync(id, true);
-    return ok ? Results.NoContent() : Results.NotFound();
-});
-
-app.MapPost("/api/bots/{id:guid}/auto-unblock", async (Guid id, IBotService botService) =>
-{
-    var ok = await botService.SetAutoResumeBlockedAsync(id, false);
-    return ok ? Results.NoContent() : Results.NotFound();
-});
-
-app.MapPost("/api/bots/{id:guid}/force-sell", async (Guid id, IBotService botService) =>
-{
-    var r = await botService.ForceSellAsync(id);
-    return r.Outcome switch
-    {
-        "not_found" => Results.Json(r, statusCode: StatusCodes.Status404NotFound),
-        "ok" => Results.Ok(r),
-        _ => Results.BadRequest(r)
-    };
-});
 
 app.MapGet("/api/copy-mirror/status", (TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror) =>
     Results.Ok(mirror.GetStatus()));
@@ -1140,15 +966,6 @@ app.MapPost("/api/copy-mirror/hub", (
     }
 });
 
-app.MapGet("/api/market/overview", async (string? symbols, IBinanceMarketService marketService) =>
-{
-    var list = (symbols ?? "BTCUSDT,ETHUSDT,SOLUSDT")
-        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-
-    var data = await marketService.GetMarketOverviewAsync(list);
-    return Results.Ok(data);
-});
-
 app.MapGet("/api/settings/binance", async (IBinanceSettingsService settingsService) =>
 {
     return Results.Ok(await settingsService.GetViewAsync());
@@ -1192,469 +1009,6 @@ app.MapPost("/api/settings/binance/arm-live", async (LiveChecklistRequest reques
     {
         return Results.BadRequest(new { error = ex.Message });
     }
-});
-
-app.MapGet("/api/advisor/suggestions", async (IMarketAdvisorService advisorService) =>
-{
-    return Results.Ok(await advisorService.GetLatestSuggestionsAsync());
-});
-
-app.MapGet("/api/bots/performance", async (string? botIds, AppDbContext db) =>
-{
-    var filter = BotIdsQuery.Parse(botIds);
-    var todayStart = DateTime.UtcNow.Date;
-    IQueryable<TradingBot> bq = db.Bots;
-    if (filter is { Count: > 0 })
-    {
-        bq = bq.Where(b => filter.Contains(b.Id));
-    }
-
-    var bots = await bq
-        .OrderByDescending(x => x.State)
-        .ThenBy(x => x.Name)
-        .ToListAsync();
-    if (bots.Count == 0)
-    {
-        return Results.Ok(Array.Empty<BotPerformanceItem>());
-    }
-
-    var idSet = bots.Select(x => x.Id).ToHashSet();
-    // Solo SELL: el PnL se materializa al cerrar; no mezclar mark-to-market de posiciones abiertas.
-    var sellsToday = await db.Trades
-        .Where(x => x.ExecutedAtUtc >= todayStart && idSet.Contains(x.BotId) && x.Side == "SELL")
-        .ToListAsync();
-
-    var dailyMap = sellsToday
-        .GroupBy(x => x.BotId)
-        .ToDictionary(g => g.Key, g => g.Sum(x => x.RealizedPnlUsdt));
-    var data = bots.Select(b => new BotPerformanceItem
-    {
-        BotId = b.Id,
-        BotName = b.Name,
-        DailyPnlUsdt = dailyMap.TryGetValue(b.Id, out var v) ? v : 0m,
-        TotalPnlUsdt = b.RealizedPnlUsdt
-    });
-    return Results.Ok(data);
-});
-
-app.MapGet("/api/bots/signals", async (string? botIds, IBotService botService) =>
-{
-    var filter = BotIdsQuery.Parse(botIds);
-    IEnumerable<Guid>? ids = filter is { Count: > 0 } ? filter : null;
-    return Results.Ok(await botService.GetSignalDiagnosticsAsync(ids));
-});
-
-app.MapGet("/api/bots/analytics", async (string? botIds, AppDbContext db) =>
-{
-    var filter = BotIdsQuery.Parse(botIds);
-    IQueryable<TradingBot> botsQuery = db.Bots;
-    if (filter is { Count: > 0 })
-    {
-        botsQuery = botsQuery.Where(b => filter.Contains(b.Id));
-    }
-
-    var bots = await botsQuery
-        .OrderByDescending(x => x.State)
-        .ThenBy(x => x.Name)
-        .ToListAsync();
-    if (bots.Count == 0)
-    {
-        return Results.Ok(Array.Empty<BotAnalyticsItem>());
-    }
-
-    var idSet = bots.Select(x => x.Id).ToHashSet();
-    var sellTrades = await db.Trades
-        .Where(x => x.Side == "SELL" && idSet.Contains(x.BotId))
-        .OrderBy(x => x.ExecutedAtUtc)
-        .ToListAsync();
-    var grouped = sellTrades.GroupBy(x => x.BotId).ToDictionary(x => x.Key, x => x.ToList());
-    var result = new List<BotAnalyticsItem>();
-    foreach (var bot in bots)
-    {
-        var closed = grouped.TryGetValue(bot.Id, out var list) ? list : [];
-        var wins = closed.Where(x => x.RealizedPnlUsdt > 0m).ToList();
-        var losses = closed.Where(x => x.RealizedPnlUsdt < 0m).ToList();
-        var sumWins = wins.Sum(x => x.RealizedPnlUsdt);
-        var sumLossAbs = Math.Abs(losses.Sum(x => x.RealizedPnlUsdt));
-        var equity = 0m;
-        var peak = 0m;
-        var maxDd = 0m;
-        foreach (var trade in closed)
-        {
-            equity += trade.RealizedPnlUsdt;
-            peak = Math.Max(peak, equity);
-            maxDd = Math.Max(maxDd, peak - equity);
-        }
-
-        result.Add(new BotAnalyticsItem
-        {
-            BotId = bot.Id,
-            BotName = bot.Name,
-            ClosedTrades = closed.Count,
-            WinRatePercent = closed.Count == 0 ? 0m : decimal.Round((wins.Count * 100m) / closed.Count, 2),
-            ProfitFactor = sumLossAbs <= 0m ? (sumWins > 0m ? 999m : 0m) : decimal.Round(sumWins / sumLossAbs, 4),
-            AvgWinUsdt = wins.Count == 0 ? 0m : decimal.Round(sumWins / wins.Count, 4),
-            AvgLossUsdt = losses.Count == 0 ? 0m : decimal.Round(losses.Sum(x => x.RealizedPnlUsdt) / losses.Count, 4),
-            MaxDrawdownUsdt = decimal.Round(maxDd, 4),
-            NetRealizedUsdt = decimal.Round(closed.Sum(x => x.RealizedPnlUsdt), 4)
-        });
-    }
-
-    foreach (var item in result)
-    {
-        var score = 0m;
-        if (item.ClosedTrades >= 100) score += 45m;
-        else score += decimal.Round((item.ClosedTrades / 100m) * 45m, 2);
-
-        var pfClamped = Math.Clamp(item.ProfitFactor, 0m, 2m);
-        score += decimal.Round((pfClamped / 2m) * 35m, 2);
-
-        var expectancyNorm = item.ClosedTrades == 0 ? 0m : item.NetRealizedUsdt / item.ClosedTrades;
-        if (expectancyNorm > 0m)
-        {
-            score += Math.Min(20m, decimal.Round(expectancyNorm * 20m, 2));
-        }
-
-        item.SolidityScore = decimal.Round(score, 2);
-        item.SolidityTier =
-            item.ClosedTrades >= 200 && item.ProfitFactor > 1.2m && expectancyNorm > 0m ? "VERDE" :
-            item.ClosedTrades >= 100 && item.ProfitFactor >= 1.0m ? "AMARILLO" :
-            "ROJO";
-        item.SolidityReason = item.SolidityTier switch
-        {
-            "VERDE" => "Muestra alta, PF>1.2 y expectancy positiva.",
-            "AMARILLO" => "Muestra intermedia o edge moderado; requiere seguimiento.",
-            _ => "Muestra insuficiente o edge no confirmado."
-        };
-    }
-
-    return Results.Ok(result.OrderByDescending(x => x.NetRealizedUsdt));
-});
-
-// Expectancy neta post-fee por estrategia (KPI del plan quality-over-quantity).
-app.MapGet("/api/dashboard/strategy-expectancy", async (string? dateFrom, string? dateTo, AppDbContext db) =>
-{
-    DateTime? fromUtc = null;
-    DateTime? toUtcExclusive = null;
-    if (!string.IsNullOrWhiteSpace(dateFrom) &&
-        DateTime.TryParse(dateFrom, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsedFrom))
-    {
-        fromUtc = parsedFrom.Date;
-    }
-
-    if (!string.IsNullOrWhiteSpace(dateTo) &&
-        DateTime.TryParse(dateTo, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsedTo))
-    {
-        toUtcExclusive = parsedTo.Date.AddDays(1);
-    }
-
-    var bots = await db.Bots.AsNoTracking().Select(b => new { b.Id, b.StrategyType }).ToListAsync();
-    var strategyByBot = bots.ToDictionary(x => x.Id, x => x.StrategyType);
-    var sellsQuery = db.Trades.AsNoTracking().Where(x => x.Side == "SELL");
-    if (fromUtc is not null)
-    {
-        sellsQuery = sellsQuery.Where(x => x.ExecutedAtUtc >= fromUtc);
-    }
-
-    if (toUtcExclusive is not null)
-    {
-        sellsQuery = sellsQuery.Where(x => x.ExecutedAtUtc < toUtcExclusive);
-    }
-
-    var sells = await sellsQuery.Select(x => new { x.BotId, x.RealizedPnlUsdt }).ToListAsync();
-    var items = sells
-        .GroupBy(x => strategyByBot.TryGetValue(x.BotId, out var st) ? st : StrategyType.Momentum)
-        .Select(g =>
-        {
-            var pnls = g.Select(x => x.RealizedPnlUsdt).ToList();
-            var wins = pnls.Where(p => p > 0m).ToList();
-            var losses = pnls.Where(p => p < 0m).ToList();
-            var sumWins = wins.Sum();
-            var sumLossAbs = Math.Abs(losses.Sum());
-            var closed = pnls.Count;
-            var net = pnls.Sum();
-            return new StrategyExpectancyItem
-            {
-                Strategy = g.Key.ToString(),
-                ClosedTrades = closed,
-                WinRatePercent = closed == 0 ? 0m : decimal.Round(wins.Count * 100m / closed, 2),
-                ProfitFactor = sumLossAbs <= 0m ? (sumWins > 0m ? 999m : 0m) : decimal.Round(sumWins / sumLossAbs, 4),
-                NetRealizedUsdt = decimal.Round(net, 4),
-                ExpectancyUsdt = closed == 0 ? 0m : decimal.Round(net / closed, 4),
-                AvgWinUsdt = wins.Count == 0 ? 0m : decimal.Round(sumWins / wins.Count, 4),
-                AvgLossUsdt = losses.Count == 0 ? 0m : decimal.Round(losses.Sum() / losses.Count, 4)
-            };
-        })
-        .OrderByDescending(x => x.NetRealizedUsdt)
-        .ToList();
-
-    return Results.Ok(items);
-});
-
-// Lectura de diagnostico ML; sin JWT para poder comprobar en navegador / monitor basico.
-app.MapGet("/api/ml/summary", async (IBinanceSettingsService settingsService, ITradeMlService mlService, CancellationToken ct) =>
-{
-    var settings = await settingsService.GetActiveSettingsAsync();
-    return Results.Ok(await mlService.GetSummaryAsync(settings, ct));
-});
-
-app.MapGet("/api/ml/diagnostics", async (IBinanceSettingsService settingsService, ITradeMlService mlService, CancellationToken ct) =>
-{
-    var settings = await settingsService.GetActiveSettingsAsync();
-    return Results.Ok(await mlService.GetDiagnosticsAsync(settings, ct));
-});
-
-app.MapGet("/api/audit/orders", async (int take, AppDbContext db) =>
-{
-    var safeTake = Math.Clamp(take <= 0 ? 50 : take, 1, 500);
-    var data = await db.OrderAuditEvents
-        .OrderByDescending(x => x.CreatedAtUtc)
-        .Take(safeTake)
-        .ToListAsync();
-    return Results.Ok(data);
-});
-
-app.MapGet("/api/system/readiness", async (AppDbContext db, IBacktestGateService gate) =>
-{
-    var settings = await db.BinanceSettings.FirstOrDefaultAsync(x => x.Id == 1) ?? new BinanceConnectionSettings();
-    var hasRunningBots = await db.Bots.AnyAsync(x => x.State == BotState.Running);
-    var exchangeConfigured = !string.IsNullOrWhiteSpace(settings.ApiKey) && !string.IsNullOrWhiteSpace(settings.ApiSecret);
-    var liveGuardsOk = settings.LiveEnabledByChecklist && !settings.GlobalKillSwitch &&
-                       (settings.Environment != BinanceEnvironment.Production || settings.LiveSafetyConfirmed);
-    var liveReady = settings.IsEnabled && settings.ExecutionMode == TradeExecutionMode.Live && exchangeConfigured && liveGuardsOk;
-    var gateReady = gate.IsLiveReady;
-    var summary = liveReady
-        ? (gateReady
-            ? "Sistema listo para Live con guardas y gate HTF OK. AutoPilot crea bots con señal BUY."
-            : $"Live guards OK. Gate HTF informativo cerrado; AutoPilot crea bots con señal BUY (MaxAutoBots={settings.MaxAutoBots}). {gate.Summary}")
-        : "Sistema funcional en paper/diagnostico. Live requiere checklist, credenciales y kill switch desactivado.";
-    return Results.Ok(new SystemReadinessView
-    {
-        AppHealthy = true,
-        HasRunningBots = hasRunningBots,
-        ExchangeConfigured = exchangeConfigured,
-        LiveGuardsOk = liveGuardsOk,
-        LiveReady = liveReady,
-        BacktestGateReady = gateReady,
-        MaxAutoBots = settings.MaxAutoBots,
-        GateSummary = gate.Summary,
-        GateEvaluatedAtUtc = gate.EvaluatedAtUtc,
-        Summary = summary
-    });
-});
-
-app.MapGet("/api/dashboard/summary", async (IBotService botService, IBinanceMarketService marketService, IMarketAdvisorService advisorService, IRuntimeStatusService runtimeStatus, IBinanceSettingsService settingsService, AppDbContext db) =>
-{
-    var bots = (await botService.GetBotsAsync()).ToList();
-    var exchangeSettings = await settingsService.GetActiveSettingsAsync();
-    var allSymbols = bots.SelectMany(x => x.Symbols).Distinct().ToList();
-    var market = allSymbols.Count == 0 ? [] : await marketService.GetMarketOverviewAsync(allSymbols);
-
-    var todayStart = DateTime.UtcNow.Date;
-    // Solo cierres SELL: no mostrar mark-to-market de compras abiertas.
-    var sellsToday = await db.Trades
-        .Where(x => x.ExecutedAtUtc >= todayStart && x.Side == "SELL")
-        .ToListAsync();
-    var dailyMap = sellsToday
-        .GroupBy(x => x.BotId)
-        .ToDictionary(g => g.Key, g => g.Sum(x => x.RealizedPnlUsdt));
-
-    var summary = new DashboardSummary
-    {
-        TotalBots = bots.Count,
-        RunningBots = bots.Count(x => x.State == BotState.Running),
-        TotalBudget = bots.Sum(x => x.BudgetUsdt),
-        TotalPnl = bots.Sum(x => x.RealizedPnlUsdt),
-        Market = market,
-        Suggestions = await advisorService.GetLatestSuggestionsAsync(),
-        LastAutoTraderRunUtc = runtimeStatus.LastAutoTraderRunUtc,
-        LastAutoTraderStatus = runtimeStatus.LastAutoTraderStatus,
-        ExecutionMode = exchangeSettings.ExecutionMode,
-        ExchangeEnvironment = exchangeSettings.Environment,
-        RealTradingEnabled = exchangeSettings.IsEnabled &&
-            exchangeSettings.ExecutionMode == TradeExecutionMode.Live &&
-            exchangeSettings.LiveEnabledByChecklist &&
-            !exchangeSettings.GlobalKillSwitch &&
-            (!string.IsNullOrWhiteSpace(exchangeSettings.ApiKey) && !string.IsNullOrWhiteSpace(exchangeSettings.ApiSecret)) &&
-            (exchangeSettings.Environment != BinanceEnvironment.Production || exchangeSettings.LiveSafetyConfirmed),
-        BotPerformance = bots.Select(b => new BotPerformanceItem
-        {
-            BotId = b.Id,
-            BotName = b.Name,
-            DailyPnlUsdt = dailyMap.TryGetValue(b.Id, out var v) ? v : 0m,
-            TotalPnlUsdt = b.RealizedPnlUsdt
-        }).OrderByDescending(x => x.TotalPnlUsdt).ToList()
-    };
-
-    return Results.Ok(summary);
-});
-
-app.MapGet("/api/dashboard/trade-kpis", async (string? dateFrom, string? dateTo, AppDbContext db) =>
-{
-    if (string.IsNullOrWhiteSpace(dateFrom) || string.IsNullOrWhiteSpace(dateTo))
-    {
-        return Results.BadRequest(new { error = "Indica dateFrom y dateTo en formato yyyy-MM-dd (calendario UTC)." });
-    }
-
-    if (!DateOnly.TryParse(dateFrom, CultureInfo.InvariantCulture, DateTimeStyles.None, out var fromDay) ||
-        !DateOnly.TryParse(dateTo, CultureInfo.InvariantCulture, DateTimeStyles.None, out var toDay))
-    {
-        return Results.BadRequest(new { error = "Fechas invalidas. Usa yyyy-MM-dd." });
-    }
-
-    if (fromDay > toDay)
-    {
-        (fromDay, toDay) = (toDay, fromDay);
-    }
-
-    var rangeStart = new DateTime(fromDay.Year, fromDay.Month, fromDay.Day, 0, 0, 0, DateTimeKind.Utc);
-    var rangeEndExclusive = new DateTime(toDay.Year, toDay.Month, toDay.Day, 0, 0, 0, DateTimeKind.Utc).AddDays(1);
-
-    var rows = await (
-        from t in db.Trades.AsNoTracking()
-        join b in db.Bots.AsNoTracking() on t.BotId equals b.Id
-        where t.ExecutedAtUtc >= rangeStart && t.ExecutedAtUtc < rangeEndExclusive
-        select new { t.Side, t.RealizedPnlUsdt, t.Price, t.Quantity, b.Id, b.Name }
-    ).ToListAsync();
-
-    var sells = rows.Where(x => string.Equals(x.Side, "SELL", StringComparison.OrdinalIgnoreCase)).ToList();
-    var winning = sells.Count(x => x.RealizedPnlUsdt > 0m);
-    var losing = sells.Count(x => x.RealizedPnlUsdt < 0m);
-    var pnlList = rows.Select(x => x.RealizedPnlUsdt).ToList();
-
-    var byBot = rows
-        .GroupBy(x => new { x.Id, x.Name })
-        .Select(g => new TradeKpisByBotItem
-        {
-            BotId = g.Key.Id,
-            BotName = g.Key.Name,
-            Trades = g.Count(),
-            RealizedPnlUsdt = g.Sum(x => x.RealizedPnlUsdt)
-        })
-        .OrderByDescending(x => x.RealizedPnlUsdt)
-        .ToList();
-
-    var summary = new TradeKpisSummary
-    {
-        RangeFromUtc = rangeStart,
-        RangeToUtcExclusive = rangeEndExclusive,
-        TotalTrades = rows.Count,
-        BuyCount = rows.Count(x => string.Equals(x.Side, "BUY", StringComparison.OrdinalIgnoreCase)),
-        SellCount = sells.Count,
-        TotalRealizedPnlUsdt = rows.Sum(x => x.RealizedPnlUsdt),
-        GrossVolumeQuoteUsdt = rows.Sum(x => x.Price * x.Quantity),
-        WinningSells = winning,
-        LosingSells = losing,
-        BestTradePnlUsdt = pnlList.Count > 0 ? pnlList.Max() : 0m,
-        WorstTradePnlUsdt = pnlList.Count > 0 ? pnlList.Min() : 0m,
-        ByBot = byBot
-    };
-
-    return Results.Ok(summary);
-});
-
-app.MapGet("/api/market/regime", async (string? symbolCsv, IMarketHistoryService marketHistory) =>
-{
-    var list = string.IsNullOrWhiteSpace(symbolCsv)
-        ? Array.Empty<string>()
-        : symbolCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-    if (list.Length == 0)
-    {
-        return Results.BadRequest(new { error = "Indica symbolCsv=BTCUSDT,ETHUSDT" });
-    }
-
-    var regimes = await marketHistory.GetRegimesAsync(list);
-    return Results.Ok(regimes.Values.OrderBy(x => x.Symbol));
-});
-
-app.MapPost("/api/market/history/sync", async (string? symbolCsv, IMarketHistoryService marketHistory) =>
-{
-    var list = string.IsNullOrWhiteSpace(symbolCsv)
-        ? new[] { "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT" }
-        : symbolCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-    await marketHistory.SyncSymbolsAsync(list);
-    return Results.Ok(new { synced = list.Length, symbols = list });
-});
-
-app.MapPost("/api/backtest/run", async (BacktestRequest request, IBacktestService backtest) =>
-    Results.Ok(await backtest.RunAsync(request)));
-
-app.MapGet("/api/backtest/gate-status", (IBacktestGateService gate) =>
-    Results.Ok(new
-    {
-        liveReady = gate.IsLiveReady,
-        summary = gate.Summary,
-        evaluatedAtUtc = gate.EvaluatedAtUtc,
-        symbols = gate.SymbolResults.Select(x => new
-        {
-            x.Symbol,
-            x.ProfitFactor,
-            x.ClosedTrades,
-            x.NetPnlUsdt,
-            x.CohortTier,
-            x.CohortReason
-        })
-    }));
-
-app.MapPost("/api/backtest/gate-refresh", async (IBacktestGateService gate) =>
-{
-    await gate.EvaluateAsync();
-    return Results.Ok(new { liveReady = gate.IsLiveReady, summary = gate.Summary });
-});
-
-app.MapGet("/api/bots/regime-status", async (IBotMaintenanceService maintenance) =>
-    Results.Ok(await maintenance.GetBotRegimeStatusAsync()));
-
-app.MapPost("/api/bots/maintenance/consolidate", async (IBotMaintenanceService maintenance) =>
-    Results.Ok(await maintenance.ConsolidateFleetAsync()));
-
-app.MapGet("/api/system/cohort-readiness", async (AppDbContext db) =>
-{
-    var sellTrades = await db.Trades.Where(x => x.Side == "SELL").ToListAsync();
-    var bots = await db.Bots.ToListAsync();
-    var grouped = sellTrades.GroupBy(x => x.BotId).ToDictionary(x => x.Key, x => x.ToList());
-    var analytics = new List<BotAnalyticsItem>();
-    foreach (var bot in bots)
-    {
-        var closed = grouped.TryGetValue(bot.Id, out var list) ? list : [];
-        var wins = closed.Where(x => x.RealizedPnlUsdt > 0m).ToList();
-        var losses = closed.Where(x => x.RealizedPnlUsdt < 0m).ToList();
-        var sumWins = wins.Sum(x => x.RealizedPnlUsdt);
-        var sumLossAbs = Math.Abs(losses.Sum(x => x.RealizedPnlUsdt));
-        var pf = sumLossAbs <= 0m ? (sumWins > 0m ? 999m : 0m) : sumWins / sumLossAbs;
-        analytics.Add(new BotAnalyticsItem
-        {
-            BotId = bot.Id,
-            BotName = bot.Name,
-            ClosedTrades = closed.Count,
-            WinRatePercent = closed.Count == 0 ? 0m : decimal.Round((wins.Count * 100m) / closed.Count, 2),
-            ProfitFactor = decimal.Round(pf, 4),
-            NetRealizedUsdt = decimal.Round(closed.Sum(x => x.RealizedPnlUsdt), 4)
-        });
-    }
-
-    var totalClosed = sellTrades.Count;
-    var aggWins = sellTrades.Where(x => x.RealizedPnlUsdt > 0m).Sum(x => x.RealizedPnlUsdt);
-    var aggLoss = Math.Abs(sellTrades.Where(x => x.RealizedPnlUsdt < 0m).Sum(x => x.RealizedPnlUsdt));
-    var aggPf = aggLoss <= 0m ? (aggWins > 0m ? 999m : 0m) : aggWins / aggLoss;
-    var aggNet = sellTrades.Sum(x => x.RealizedPnlUsdt);
-    var tier = totalClosed >= 200 && aggPf > 1.2m && aggNet > 0m ? "VERDE" :
-        totalClosed >= 100 && aggPf >= 1.0m ? "AMARILLO" : "ROJO";
-    return Results.Ok(new CohortReadinessView
-    {
-        LiveReadyBySample = tier is "VERDE" or "AMARILLO",
-        TotalClosedSells = totalClosed,
-        AggregateProfitFactor = decimal.Round(aggPf, 4),
-        AggregateNetPnlUsdt = decimal.Round(aggNet, 4),
-        Tier = tier,
-        Summary = tier switch
-        {
-            "VERDE" => "Muestra y edge adecuados para considerar Live con tamano pequeno.",
-            "AMARILLO" => "Edge moderado; seguir en paper y acumular mas cierres.",
-            _ => "Muestra insuficiente o edge no confirmado; permanecer en paper."
-        },
-        BotAnalytics = analytics.OrderByDescending(x => x.NetRealizedUsdt).ToList()
-    });
 });
 
 app.MapRazorComponents<App>()

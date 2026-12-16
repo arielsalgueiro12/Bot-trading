@@ -87,31 +87,6 @@ else
                     <label class="form-check-label ms-2">Live armado por checklist</label>
                 </div>
 
-                <div class="form-check mb-2">
-                    <input class="form-check-input" type="checkbox" checked="@AutoMonitoringEnabled" @onchange="OnAutoMonitoringChanged" />
-                    <label class="form-check-label ms-2">Monitoreo automatico de bots (auto-creador/supervisor)</label>
-                </div>
-                <label class="form-label">Capacidad maxima de AutoBots</label>
-                <InputNumber class="form-control mb-2" @bind-Value="_form.MaxAutoBots" disabled="@(!AutoMonitoringEnabled)" />
-                <label class="form-label">Min. minutos detenido tras parada por riesgo (antes de reciclar bot)</label>
-                <InputNumber class="form-control mb-3" @bind-Value="_form.MinStoppedAfterRiskStopMinutes" disabled="@(!AutoMonitoringEnabled)" />
-                <div class="text-muted small mb-2">Paradas operativas (rebalanceo/supervisor) siguen usando la espera corta configurada en el servidor.</div>
-
-                <hr />
-                <h6>ML Fase 1</h6>
-                <div class="form-check mb-2">
-                    <InputCheckbox class="form-check-input" @bind-Value="_form.MlEnabled" />
-                    <label class="form-check-label ms-2">Habilitar modelo ML para decisiones de entrada</label>
-                </div>
-                <div class="form-check mb-2">
-                    <InputCheckbox class="form-check-input" @bind-Value="_form.MlShadowMode" />
-                    <label class="form-check-label ms-2">Modo sombra (no bloquea entradas, solo mide)</label>
-                </div>
-                <label class="form-label">Probabilidad minima de acierto (si sombra = OFF)</label>
-                <InputNumber class="form-control mb-2" @bind-Value="_form.MlMinWinProbability" />
-                <label class="form-label">Muestras minimas para entrenar modelo</label>
-                <InputNumber class="form-control mb-3" @bind-Value="_form.MlMinSamples" />
-
                 <hr />
                 <h6>Spot API</h6>
                 <p class="small text-muted mb-2">
@@ -284,7 +259,7 @@ else
             LiveSafetyConfirmed = current.LiveSafetyConfirmed,
             LiveEnabledByChecklist = current.LiveEnabledByChecklist,
             GlobalKillSwitch = current.GlobalKillSwitch,
-            MaxAutoBots = current.MaxAutoBots,
+            MaxAutoBots = 0,
             AutoControlTuningEnabled = current.AutoControlTuningEnabled,
             SupervisorInactiveMinutes = current.SupervisorInactiveMinutes <= 0 ? 180 : current.SupervisorInactiveMinutes,
             RebalanceOutOfTopCycles = current.RebalanceOutOfTopCycles <= 0 ? 3 : current.RebalanceOutOfTopCycles,
@@ -350,19 +325,6 @@ else
         {
             Loading.End();
         }
-    }
-
-    private bool AutoMonitoringEnabled => _form is not null && _form.MaxAutoBots > 0;
-
-    private void OnAutoMonitoringChanged(ChangeEventArgs args)
-    {
-        if (_form is null)
-        {
-            return;
-        }
-
-        var enabled = args.Value is bool value && value;
-        _form.MaxAutoBots = enabled ? Math.Max(1, _form.MaxAutoBots) : 0;
     }
 
     private async Task CheckAccountSummary()
