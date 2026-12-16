@@ -1,11 +1,344 @@
 @page "/"
+@using System.Globalization
+@using TradingBots.App.Services.CopyMirror
+@inject IHttpClientFactory HttpFactory
 @inject NavigationManager Nav
+@inject ICopyMirrorService Mirror
 
-<PageTitle>Copy Trading</PageTitle>
+<PageTitle>Dashboard</PageTitle>
+
+<h1 class="tb-page-title">Dashboard</h1>
+<p class="tb-page-lead text-muted mb-3">
+    Evolución de los cierres del copy. Hoy, mes y año usan el calendario UTC.
+    El rango de abajo filtra gráficos y tablas.
+</p>
+
+<div class="d-flex flex-wrap gap-2 mb-4">
+    <div class="btn-group btn-group-sm" role="group">
+        @foreach (var src in Sources)
+        {
+            <button type="button" class="btn @( _source == src.Key ? "btn-primary" : "btn-outline-light")"
+                    @onclick="() => SetSource(src.Key)">@src.Label</button>
+        }
+    </div>
+    <div class="btn-group btn-group-sm" role="group">
+        @foreach (var r in Ranges)
+        {
+            <button type="button" class="btn @( _range == r.Key ? "btn-primary" : "btn-outline-light")"
+                    @onclick="() => SetRange(r.Key)">@r.Label</button>
+        }
+    </div>
+</div>
+
+@if (!string.IsNullOrWhiteSpace(_error))
+{
+    <div class="alert alert-danger">@_error</div>
+}
+else if (_report is null)
+{
+    <p class="text-muted">Cargando estadisticas...</p>
+}
+else
+{
+    var hub = Mirror.GetStatus();
+    <div class="row g-3 mb-3">
+        <div class="col-6 col-md-3">
+            <div class="card h-100"><div class="card-body">
+                <div class="text-muted small">Hoy</div>
+                <div class="fs-4 @PnlClass(_report.TodayPnlUsdt)">@FmtSigned(_report.TodayPnlUsdt)</div>
+                <div class="small text-muted">@_report.TodayClosed cierres</div>
+            </div></div>
+        </div>
+        <div class="col-6 col-md-3">
+            <div class="card h-100"><div class="card-body">
+                <div class="text-muted small">Este mes</div>
+                <div class="fs-4 @PnlClass(_report.MonthPnlUsdt)">@FmtSigned(_report.MonthPnlUsdt)</div>
+                <div class="small text-muted">@_report.MonthClosed cierres</div>
+            </div></div>
+        </div>
+        <div class="col-6 col-md-3">
+            <div class="card h-100"><div class="card-body">
+                <div class="text-muted small">Este año</div>
+                <div class="fs-4 @PnlClass(_report.YearPnlUsdt)">@FmtSigned(_report.YearPnlUsdt)</div>
+                <div class="small text-muted">@_report.YearClosed cierres</div>
+            </div></div>
+        </div>
+        <div class="col-6 col-md-3">
+            <div class="card h-100"><div class="card-body">
+                <div class="text-muted small">Rango (@RangeLabel(_report.Range))</div>
+                <div class="fs-4 @PnlClass(_report.NetPnlUsdt)">@FmtSigned(_report.NetPnlUsdt)</div>
+                <div class="small text-muted">@_report.ClosedCount cierres · fees @Fmt(_report.FeesUsdt)</div>
+            </div></div>
+        </div>
+    </div>
+
+    <div class="row g-3 mb-4">
+        @Kpi("Win rate", $"{_report.WinRatePercent:0.#}%", $"{_report.Wins}W / {_report.Losses}L / {_report.Breakeven} BE")
+        @Kpi("Profit factor", _report.ProfitFactor is null ? "∞" : _report.ProfitFactor.Value.ToString("0.##"), "ganancia bruta / perdida bruta")
+        @Kpi("Media win / loss", $"{FmtSigned(_report.AvgWinUsdt)} / {FmtSigned(_report.AvgLossUsdt)}", $"mejor {FmtSigned(_report.BestTradeUsdt)} · peor {FmtSigned(_report.WorstTradeUsdt)}")
+        @Kpi("Max drawdown", Fmt(_report.MaxDrawdownUsdt), $"mirrors {hub.ActiveCount}/{hub.MaxConcurrent} · pool {hub.PoolSlotsBusy}/{hub.PoolSlotsTotal}")
+    </div>
+
+    <div class="row g-3 mb-4">
+        <div class="col-lg-7">
+            <div class="card h-100">
+                <div class="card-header">Curva de equity (USDT)</div>
+                <div class="card-body">
+                    @if (_report.Equity.Count < 2)
+                    {
+                        <p class="text-muted small mb-0">Hacen falta al menos 2 cierres en el rango para dibujar la curva.</p>
+                    }
+                    else
+                    {
+                        @EquitySvg(_report.Equity)
+                    }
+                </div>
+            </div>
+        </div>
+        <div class="col-lg-5">
+            <div class="card h-100">
+                <div class="card-header">PnL diario</div>
+                <div class="card-body">
+                    @if (_report.Daily.All(x => x.ClosedCount == 0))
+                    {
+                        <p class="text-muted small mb-0">Sin cierres en el rango.</p>
+                    }
+                    else
+                    {
+                        @BarsSvg(_report.Daily.Where(x => x.ClosedCount > 0 || _report.Range is "7d" or "30d").TakeLast(40).ToList())
+                    }
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="row g-3 mb-4">
+        <div class="col-lg-4">@BucketTable("Por mes", _report.Monthly)</div>
+        <div class="col-lg-4">@BucketTable("Por año", _report.Yearly)</div>
+        <div class="col-lg-4">@GroupTable("Por simbolo", _report.BySymbol)</div>
+    </div>
+
+    <div class="card mb-4">
+        <div class="card-header">Por lead</div>
+        <div class="card-body p-0">
+            @if (_report.ByLead.Count == 0)
+            {
+                <p class="text-muted small p-3 mb-0">Sin cierres en el rango.</p>
+            }
+            else
+            {
+                <div class="table-responsive">
+                    <table class="table table-sm mb-0 align-middle">
+                        <thead>
+                        <tr>
+                            <th>Lead</th>
+                            <th class="text-end">Cierres</th>
+                            <th class="text-end">Win %</th>
+                            <th class="text-end">PnL</th>
+                            <th class="text-end">Fees</th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        @foreach (var g in _report.ByLead)
+                        {
+                            <tr>
+                                <td>@g.Label</td>
+                                <td class="text-end">@g.ClosedCount</td>
+                                <td class="text-end">@g.WinRatePercent.ToString("0.#")%</td>
+                                <td class="text-end @PnlClass(g.NetPnlUsdt)">@FmtSigned(g.NetPnlUsdt)</td>
+                                <td class="text-end">@Fmt(g.FeesUsdt)</td>
+                            </tr>
+                        }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </div>
+    </div>
+}
 
 @code {
-    protected override void OnInitialized()
+    private static readonly (string Key, string Label)[] Sources =
+    [
+        ("copy", "Copy real"),
+        ("shadow", "Shadow"),
+        ("all", "Todo")
+    ];
+
+    private static readonly (string Key, string Label)[] Ranges =
+    [
+        ("7d", "7d"),
+        ("30d", "30d"),
+        ("90d", "90d"),
+        ("ytd", "Año"),
+        ("all", "Todo")
+    ];
+
+    private CopyAnalyticsReport? _report;
+    private string _error = string.Empty;
+    private string _source = "copy";
+    private string _range = "30d";
+    private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+
+    protected override async Task OnInitializedAsync() => await LoadAsync();
+
+    private async Task SetSource(string source)
     {
-        Nav.NavigateTo("/copy-trading", replace: true);
+        _source = source;
+        await LoadAsync();
+    }
+
+    private async Task SetRange(string range)
+    {
+        _range = range;
+        await LoadAsync();
+    }
+
+    private async Task LoadAsync()
+    {
+        _error = string.Empty;
+        try
+        {
+            var client = HttpFactory.CreateClient();
+            client.BaseAddress = new Uri(Nav.BaseUri);
+            _report = await client.GetFromJsonAsync<CopyAnalyticsReport>(
+                $"/api/copy-mirror/analytics?range={Uri.EscapeDataString(_range)}&source={Uri.EscapeDataString(_source)}");
+        }
+        catch (Exception ex)
+        {
+            _report = null;
+            _error = ex.Message;
+        }
+    }
+
+    private static string RangeLabel(string key) =>
+        Ranges.FirstOrDefault(x => x.Key == key).Label is { Length: > 0 } label ? label : key;
+
+    private static string PnlClass(decimal v) => v > 0m ? "text-success" : v < 0m ? "text-danger" : string.Empty;
+
+    private static string Fmt(decimal v) => v.ToString("0.##", Inv);
+
+    private static string FmtSigned(decimal v) => (v > 0m ? "+" : string.Empty) + v.ToString("0.##", Inv);
+
+    private RenderFragment Kpi(string title, string value, string hint) => @<div class="col-6 col-lg-3">
+        <div class="card h-100"><div class="card-body">
+            <div class="text-muted small">@title</div>
+            <div class="fs-5">@value</div>
+            <div class="small text-muted">@hint</div>
+        </div></div>
+    </div>;
+
+    private RenderFragment BucketTable(string title, IReadOnlyList<CopyAnalyticsBucket> rows) => @<div class="card h-100">
+        <div class="card-header">@title</div>
+        <div class="card-body p-0">
+            @if (rows.Count == 0)
+            {
+                <p class="text-muted small p-3 mb-0">Sin datos.</p>
+            }
+            else
+            {
+                <div class="table-responsive" style="max-height:280px;overflow:auto;">
+                    <table class="table table-sm mb-0">
+                        <thead><tr><th>Periodo</th><th class="text-end">N</th><th class="text-end">PnL</th></tr></thead>
+                        <tbody>
+                        @foreach (var row in rows.OrderByDescending(x => x.Label))
+                        {
+                            <tr>
+                                <td>@row.Label</td>
+                                <td class="text-end">@row.ClosedCount</td>
+                                <td class="text-end @PnlClass(row.NetPnlUsdt)">@FmtSigned(row.NetPnlUsdt)</td>
+                            </tr>
+                        }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </div>
+    </div>;
+
+    private RenderFragment GroupTable(string title, IReadOnlyList<CopyAnalyticsGroup> rows) => @<div class="card h-100">
+        <div class="card-header">@title</div>
+        <div class="card-body p-0">
+            @if (rows.Count == 0)
+            {
+                <p class="text-muted small p-3 mb-0">Sin datos.</p>
+            }
+            else
+            {
+                <div class="table-responsive" style="max-height:280px;overflow:auto;">
+                    <table class="table table-sm mb-0">
+                        <thead><tr><th></th><th class="text-end">N</th><th class="text-end">PnL</th></tr></thead>
+                        <tbody>
+                        @foreach (var row in rows.Take(12))
+                        {
+                            <tr>
+                                <td>@row.Label</td>
+                                <td class="text-end">@row.ClosedCount</td>
+                                <td class="text-end @PnlClass(row.NetPnlUsdt)">@FmtSigned(row.NetPnlUsdt)</td>
+                            </tr>
+                        }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </div>
+    </div>;
+
+    private static RenderFragment EquitySvg(IReadOnlyList<CopyAnalyticsPoint> points)
+    {
+        const double w = 640;
+        const double h = 220;
+        const double pad = 16;
+        var values = points.Select(p => (double)p.EquityUsdt).ToList();
+        var min = Math.Min(0, values.Min());
+        var max = Math.Max(0, values.Max());
+        if (Math.Abs(max - min) < 0.0001)
+        {
+            max = min + 1;
+        }
+
+        double X(int i) => pad + i * (w - pad * 2) / Math.Max(1, points.Count - 1);
+        double Y(double v) => pad + (max - v) / (max - min) * (h - pad * 2);
+        var path = string.Join(" ", points.Select((p, i) => $"{(i == 0 ? "M" : "L")}{X(i).ToString("0.##", Inv)} {Y((double)p.EquityUsdt).ToString("0.##", Inv)}"));
+        var zero = Y(0);
+        var last = points[^1].EquityUsdt;
+        return @<svg viewBox="0 0 640 220" width="100%" role="img" aria-label="Curva de equity">
+            <line x1="@pad" x2="@(w - pad)" y1="@zero.ToString("0.##", Inv)" y2="@zero.ToString("0.##", Inv)" stroke="rgba(255,255,255,.2)" />
+            <path d="@path" fill="none" stroke="@(last >= 0 ? "#3dd68c" : "#ff6b6b")" stroke-width="2.5" />
+        </svg>;
+    }
+
+    private static RenderFragment BarsSvg(IReadOnlyList<CopyAnalyticsBucket> days)
+    {
+        const double w = 520;
+        const double h = 220;
+        const double pad = 16;
+        if (days.Count == 0)
+        {
+            return @<p class="text-muted small mb-0">Sin datos.</p>;
+        }
+
+        var values = days.Select(d => (double)d.NetPnlUsdt).ToList();
+        var min = Math.Min(0, values.Min());
+        var max = Math.Max(0, values.Max());
+        if (Math.Abs(max - min) < 0.0001)
+        {
+            max = min + 1;
+        }
+
+        var slot = (w - pad * 2) / days.Count;
+        double Y(double v) => pad + (max - v) / (max - min) * (h - pad * 2);
+        var zero = Y(0);
+        return @<svg viewBox="0 0 520 220" width="100%" role="img" aria-label="PnL diario">
+            <line x1="@pad" x2="@(w - pad)" y1="@zero.ToString("0.##", Inv)" y2="@zero.ToString("0.##", Inv)" stroke="rgba(255,255,255,.2)" />
+            @for (var i = 0; i < days.Count; i++)
+            {
+                var v = (double)days[i].NetPnlUsdt;
+                var y1 = Math.Min(Y(v), zero);
+                var y2 = Math.Max(Y(v), zero);
+                var x = pad + i * slot + 1;
+                <rect x="@x.ToString("0.##", Inv)" y="@y1.ToString("0.##", Inv)" width="@Math.Max(1, slot - 2).ToString("0.##", Inv)" height="@Math.Max(1, y2 - y1).ToString("0.##", Inv)" fill="@(v >= 0 ? "#3dd68c" : "#ff6b6b")" />
+            }
+        </svg>;
     }
 }

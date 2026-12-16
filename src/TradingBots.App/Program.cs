@@ -815,6 +815,13 @@ app.MapGet("/api/copy-mirror/stats", (
     string? leadPortfolioId) =>
     Results.Ok(mirror.GetTradeStats(leadPortfolioId)));
 
+app.MapGet("/api/copy-mirror/analytics", async (
+    AppDbContext db,
+    string? range,
+    string? source,
+    CancellationToken ct) =>
+    Results.Ok(await TradingBots.App.Services.CopyMirror.CopyMirrorAnalytics.BuildAsync(db, range, source, ct)));
+
 app.MapGet("/api/copy-mirror/watchlist", (TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror) =>
     Results.Ok(mirror.GetWatchlist()));
 
