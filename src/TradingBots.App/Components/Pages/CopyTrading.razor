@@ -779,7 +779,20 @@
         _uiCts = new CancellationTokenSource();
         _timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
         _ = RefreshLoopAsync(_uiCts.Token);
+        _loadingBoard = true;
+        _boardTab = BoardTab.Spot;
+        _boardNote = "Filtrando leads Spot-compatible...";
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender)
+        {
+            return;
+        }
+
         await LoadSpotBoardAsync();
+        await InvokeAsync(StateHasChanged);
     }
 
     private async Task RefreshLoopAsync(CancellationToken ct)
@@ -817,7 +830,9 @@
         _boardNote = "Filtrando leads Spot-compatible...";
         try
         {
-            var board = await Mirror.GetSpotCompatibleLeaderboardAsync();
+            using var boardCts = CancellationTokenSource.CreateLinkedTokenSource(_uiCts?.Token ?? CancellationToken.None);
+            boardCts.CancelAfter(TimeSpan.FromSeconds(90));
+            var board = await Mirror.GetSpotCompatibleLeaderboardAsync(boardCts.Token);
             _leads.Clear();
             _leads.AddRange(board.Leads);
             _boardNote = board.Note;
@@ -827,6 +842,11 @@
                     ? "No hay leads Spot-compatible ahora. Prueba el listado Futures."
                     : board.Note;
             }
+        }
+        catch (OperationCanceledException)
+        {
+            _error = "El listado de leads tardo demasiado. Pulsa Actualizar o prueba el listado Futures.";
+            _boardNote = null;
         }
         catch (Exception ex)
         {
