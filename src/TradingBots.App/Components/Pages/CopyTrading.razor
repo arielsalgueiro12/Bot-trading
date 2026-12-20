@@ -302,16 +302,12 @@
                 </button>
             </div>
             <div class="col-md-3">
-                <label class="form-label small mb-1">Max hold (horas)</label>
-                <input class="form-control form-control-sm" type="number" min="2" max="48" step="1"
-                       @bind="_hub.MaxHoldHours" @bind:event="oninput"
-                       @bind:culture="CultureInfo.InvariantCulture" />
-                <div class="form-text">Auto-cierre solo si hay profit neto tras fees.</div>
-            </div>
-            <div class="col-md-3">
                 <button class="btn btn-sm btn-outline-primary w-100" type="button" @onclick="SaveHubAsync" disabled="@_savingHub">
                     @(_savingHub ? "Guardando..." : "Guardar pool")
                 </button>
+            </div>
+            <div class="col-md-6">
+                <div class="form-text mb-1">El cierre se hace solo cuando lo ejecuta el lead.</div>
             </div>
         </div>
         @if (st.PoolLots.Count > 0)
@@ -550,7 +546,7 @@
             <div class="card-header">Resumen hub</div>
             <div class="card-body small">
                 <div><strong>Activos:</strong> @st.ActiveCount / @st.MaxConcurrent</div>
-                <div><strong>Pool:</strong> @st.PoolSlotsBusy / @st.PoolSlotsTotal · @string.Join("+", st.Hub.Slots.Select(s => s.QuoteUsdt.ToString("0"))) USDT · hold @st.Hub.MaxHoldHours h</div>
+                <div><strong>Pool:</strong> @st.PoolSlotsBusy / @st.PoolSlotsTotal · @string.Join("+", st.Hub.Slots.Select(s => s.QuoteUsdt.ToString("0"))) USDT · cierre solo por lead</div>
                 <div><strong>Ultimo poll:</strong> @(st.LastPollUtc?.ToString("HH:mm:ss") ?? "—")</div>
                 <div><strong>Delay poll:</strong> @st.RecommendedDelayMs ms @(st.FailStreak > 0 ? $"(backoff fail={st.FailStreak})" : "")</div>
                 <div><strong>Vistos / buy / sell:</strong> @st.SeenOrders / @st.MirroredBuys / @st.MirroredSells</div>
@@ -1171,14 +1167,13 @@
                 Slots = _hub.Slots
                     .Select(s => new CopyMirrorPoolSlotConfig { Id = s.Id, QuoteUsdt = s.QuoteUsdt })
                     .ToList(),
-                MaxHoldHours = _hub.MaxHoldHours,
                 QuotePerTradeUsdt = _hub.Slots.FirstOrDefault()?.QuoteUsdt ?? 30m,
                 PoolSlots = _hub.Slots.Count
             });
             _hub = Mirror.GetHubConfig();
             _info =
                 $"Pool guardado: {string.Join("+", _hub.Slots.Select(s => $"{s.QuoteUsdt:0}"))} USDT " +
-                $"({_hub.Slots.Count} slots), maxHold={_hub.MaxHoldHours}h.";
+                $"({_hub.Slots.Count} slots). Cierre solo cuando lo ejecuta el lead.";
         }
         catch (Exception ex)
         {

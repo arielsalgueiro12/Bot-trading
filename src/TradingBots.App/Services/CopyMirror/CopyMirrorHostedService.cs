@@ -30,7 +30,6 @@ public sealed class CopyMirrorHostedService(
                     if (status.ActiveCount > 0)
                     {
                         await mirrorService.PollOnceAsync(scope.ServiceProvider, stoppingToken);
-                        await mirrorService.TryAutoCloseExpiredAsync(scope.ServiceProvider, stoppingToken);
                     }
 
                     // Watchlist: scorea ops del lead en paper (sin ejecutar).

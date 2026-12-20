@@ -37,8 +37,6 @@ public interface ICopyMirrorService
     Task PollOnceAsync(IServiceProvider scopedServices, CancellationToken ct = default);
     /// <summary>Sigue leads de watchlist en paper (sin ejecutar) para scorear PnL del lead.</summary>
     Task PollWatchlistShadowsAsync(CancellationToken ct = default);
-    /// <summary>Cierra por timeout solo si hay profit neto tras fees.</summary>
-    Task TryAutoCloseExpiredAsync(IServiceProvider scopedServices, CancellationToken ct = default);
     /// <summary>True si hay mirrors activos o candidatos shadow que pollar.</summary>
     bool HasWorkToPoll();
 }
@@ -99,9 +97,7 @@ public sealed class CopyMirrorService(
     private int _restored;
     private CopyMirrorHubConfig _hubConfig = NormalizeHub(new CopyMirrorHubConfig());
     private readonly HashSet<Guid> _busySlots = [];
-    private const decimal AutoCloseMinNetUsdt = 0.01m;
     private const decimal FuturesTakerFeeRate = 0.0004m;
-    private const decimal SpotTakerFeeRate = 0.001m;
 
     private sealed class MirrorSession
     {
@@ -238,7 +234,7 @@ public sealed class CopyMirrorService(
 
             summary =
                 $"Pool actualizado: {string.Join("+", _hubConfig.Slots.Select(s => $"{s.QuoteUsdt:0}"))} USDT " +
-                $"({_hubConfig.Slots.Count} slots), maxHold={_hubConfig.MaxHoldHours}h.";
+                $"({_hubConfig.Slots.Count} slots). Cierre solo cuando lo ejecuta el lead.";
         }
 
         _ = PersistHubConfigAsync();
@@ -3056,166 +3052,6 @@ public sealed class CopyMirrorService(
         {
             logger.LogWarning(ex, "CopyMirror load events from DB failed");
         }
-    }
-
-    public async Task TryAutoCloseExpiredAsync(IServiceProvider scopedServices, CancellationToken ct = default)
-    {
-        int maxHoldHours;
-        List<(MirrorSession Session, string Symbol, string Side, string Venue, decimal Qty, LotBasis Basis)> candidates;
-        lock (_gate)
-        {
-            maxHoldHours = Math.Clamp(_hubConfig.MaxHoldHours, 2, 48);
-            var cutoff = DateTime.UtcNow.AddHours(-maxHoldHours);
-            candidates = [];
-            foreach (var session in _sessions.Values.Where(s => s.Settings.Enabled && !s.Settings.DryRun))
-            {
-                foreach (var kv in session.OpenFutLong)
-                {
-                    if (kv.Value > 0m &&
-                        session.FutLongBasis.TryGetValue(kv.Key, out var b) &&
-                        b.OpenedAtUtc <= cutoff)
-                    {
-                        candidates.Add((session, kv.Key, "LONG", "Futures", kv.Value, b));
-                    }
-                }
-
-                foreach (var kv in session.OpenFutShort)
-                {
-                    if (kv.Value > 0m &&
-                        session.FutShortBasis.TryGetValue(kv.Key, out var b) &&
-                        b.OpenedAtUtc <= cutoff)
-                    {
-                        candidates.Add((session, kv.Key, "SHORT", "Futures", kv.Value, b));
-                    }
-                }
-
-                foreach (var kv in session.OpenQty)
-                {
-                    if (kv.Value > 0m &&
-                        session.SpotBasis.TryGetValue(kv.Key, out var b) &&
-                        b.OpenedAtUtc <= cutoff)
-                    {
-                        candidates.Add((session, kv.Key, "LONG", "Spot", kv.Value, b));
-                    }
-                }
-            }
-        }
-
-        if (candidates.Count == 0)
-        {
-            return;
-        }
-
-        var spotExec = scopedServices.GetRequiredService<IBinanceTradeExecutionService>();
-        var futExec = scopedServices.GetRequiredService<IBinanceFuturesExecutionService>();
-
-        foreach (var c in candidates)
-        {
-            ct.ThrowIfCancellationRequested();
-            try
-            {
-                await TryAutoCloseOneAsync(c.Session, c.Symbol, c.Side, c.Venue, c.Qty, c.Basis, maxHoldHours, spotExec, futExec, ct);
-            }
-            catch (Exception ex)
-            {
-                logger.LogDebug(ex, "Auto-close failed {Lead} {Symbol}", c.Session.Settings.LeadPortfolioId, c.Symbol);
-            }
-        }
-    }
-
-    private async Task TryAutoCloseOneAsync(
-        MirrorSession session,
-        string symbol,
-        string positionSide,
-        string venue,
-        decimal qty,
-        LotBasis basis,
-        int maxHoldHours,
-        IBinanceTradeExecutionService spotExec,
-        IBinanceFuturesExecutionService futExec,
-        CancellationToken ct)
-    {
-        if (basis.AvgEntry <= 0m || qty <= 0m)
-        {
-            return;
-        }
-
-        var isShort = positionSide == "SHORT";
-        var mark = venue == "Spot"
-            ? await spotExec.GetLastPriceAsync(symbol, ct)
-            : await futExec.GetMarkPriceAsync(symbol, ct);
-        if (mark <= 0m)
-        {
-            return;
-        }
-
-        var feeRate = venue == "Spot" ? SpotTakerFeeRate : FuturesTakerFeeRate;
-        var closeFeeEst = decimal.Round(qty * mark * feeRate, 8, MidpointRounding.AwayFromZero);
-        var gross = isShort ? (basis.AvgEntry - mark) * qty : (mark - basis.AvgEntry) * qty;
-        var net = decimal.Round(gross - basis.OpenFeesUsdt - closeFeeEst, 4, MidpointRounding.AwayFromZero);
-        var holdH = Math.Max(0, (DateTime.UtcNow - basis.OpenedAtUtc).TotalHours);
-
-        if (net < AutoCloseMinNetUsdt)
-        {
-            PushHubEvent(session, "info",
-                $"[{DisplayName(session)}] AUTO-CLOSE omitido {positionSide} {symbol}: " +
-                $"sin profit neto tras fees (net={Fmt(net)} USDT, hold={holdH:0.#}h/{maxHoldHours}h).",
-                symbol, "SELL", "live", qty, mark, null);
-            return;
-        }
-
-        if (venue == "Spot")
-        {
-            var fill = await spotExec.MarketSellAsync(symbol, qty, botId: null, ct);
-            if (fill is null || fill.ExecutedQuantity <= 0m)
-            {
-                PushHubEvent(session, "info",
-                    $"[{DisplayName(session)}] AUTO-CLOSE Spot {symbol} falló: {spotExec.GetLastExecutionError()}",
-                    symbol, "SELL", "live", qty, mark, null);
-                return;
-            }
-
-            var (pnl, fees, result, feeEst) =
-                ResolveClosePnl(isShort: false, fill.ExecutedQuantity, fill.AveragePrice, basis, fill);
-            BookClear(session.OpenQty, session.SpotBasis, symbol);
-            PersistOpenPositions(session);
-            Interlocked.Increment(ref session.MirroredSells);
-            PushHubEvent(session, "executed",
-                FormatCloseMessage(session, "AUTO-CLOSE Spot", symbol, fill, pnl, fees, result, feeEst),
-                symbol, "SELL", "live", fill.ExecutedQuantity, fill.AveragePrice, null,
-                realizedPnlUsdt: pnl, feesUsdt: fees > 0m ? fees : null,
-                feeIsEstimated: feeEst, pnlResult: result);
-            return;
-        }
-
-        var futFill = await futExec.MarketPositionAsync(
-            symbol,
-            positionSide,
-            open: false,
-            quoteUsdtOrCloseQty: qty,
-            quoteIsNotional: false,
-            leverage: session.Settings.FuturesLeverage,
-            ct);
-        if (futFill is null || futFill.ExecutedQuantity <= 0m)
-        {
-            PushHubEvent(session, "info",
-                $"[{DisplayName(session)}] AUTO-CLOSE Futures {positionSide} {symbol} falló: {futExec.GetLastExecutionError()}",
-                symbol, "SELL", "live", qty, mark, null);
-            return;
-        }
-
-        var book = isShort ? session.OpenFutShort : session.OpenFutLong;
-        var basisBook = isShort ? session.FutShortBasis : session.FutLongBasis;
-        var (futPnl, futFees, futResult, futFeeEst) =
-            ResolveClosePnl(isShort, futFill.ExecutedQuantity, futFill.AveragePrice, basis, futFill);
-        BookClear(book, basisBook, symbol);
-        PersistOpenPositions(session);
-        Interlocked.Increment(ref session.MirroredSells);
-        PushHubEvent(session, "executed",
-            FormatCloseMessage(session, $"AUTO-CLOSE Futures {positionSide}", symbol, futFill, futPnl, futFees, futResult, futFeeEst),
-            symbol, "SELL", "live", futFill.ExecutedQuantity, futFill.AveragePrice, null,
-            realizedPnlUsdt: futPnl, feesUsdt: futFees > 0m ? futFees : null,
-            feeIsEstimated: futFeeEst, pnlResult: futResult);
     }
 
     private async Task LoadHubConfigAsync(AppDbContext db, CancellationToken ct)
