@@ -80,6 +80,10 @@ public sealed class CopyMirrorService(
         public ConcurrentDictionary<string, ShadowLot> OpenLong { get; } = new(StringComparer.OrdinalIgnoreCase);
         public ConcurrentDictionary<string, ShadowLot> OpenShort { get; } = new(StringComparer.OrdinalIgnoreCase);
         public bool WarmingUp { get; set; } = true;
+        public bool HistoryReady { get; set; }
+        public int ClosedCount { get; set; }
+        public decimal RealizedPnlUsdt { get; set; }
+        public decimal FeesUsdt { get; set; }
         public DateTime? LastPollUtc { get; set; }
         public string LastError { get; set; } = string.Empty;
         public int FailStreak;
@@ -87,11 +91,31 @@ public sealed class CopyMirrorService(
 
     private sealed class ShadowLot
     {
-        public decimal Qty { get; init; }
-        public decimal AvgEntry { get; init; }
-        public decimal OpenFeesUsdt { get; init; }
-        public decimal QuoteUsdt { get; init; }
-        public DateTime OpenedAtUtc { get; init; } = DateTime.UtcNow;
+        public decimal Qty { get; set; }
+        public decimal AvgEntry { get; set; }
+        public decimal OpenFeesUsdt { get; set; }
+        public decimal QuoteUsdt { get; set; }
+        public DateTime OpenedAtUtc { get; set; } = DateTime.UtcNow;
+    }
+
+    private sealed class ShadowStateDto
+    {
+        public bool HistoryReady { get; set; }
+        public List<string> Seen { get; set; } = [];
+        public Dictionary<string, ShadowLotDto> OpenLong { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, ShadowLotDto> OpenShort { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        public int ClosedCount { get; set; }
+        public decimal RealizedPnlUsdt { get; set; }
+        public decimal FeesUsdt { get; set; }
+    }
+
+    private sealed class ShadowLotDto
+    {
+        public decimal Qty { get; set; }
+        public decimal AvgEntry { get; set; }
+        public decimal OpenFeesUsdt { get; set; }
+        public decimal QuoteUsdt { get; set; }
+        public DateTime OpenedAtUtc { get; set; }
     }
     private CopyLeadBoardResult? _spotBoardCache;
     private DateTime _spotBoardCacheUtc = DateTime.MinValue;
@@ -952,6 +976,7 @@ public sealed class CopyMirrorService(
             await LoadPersistedEventsAsync(ct);
             await SeedWatchlistFromActiveAsync(db, rows, ct);
             SyncShadowTrackersFromWatchlist();
+            LoadShadowStatesFromDb();
 
             if (rows.Count > 0)
             {
@@ -975,7 +1000,7 @@ public sealed class CopyMirrorService(
             if (shadowCount > 0)
             {
                 PushHubEventStandalone("info",
-                    $"Shadow watchlist: {shadowCount} lead(s) en paper (scorean ops del lead sin ejecutar).");
+                    $"Shadow watchlist: {shadowCount} lead(s) en paper (recogen historial y ops nuevas del lead, sin ejecutar).");
             }
         }
         catch (Exception ex)
@@ -2369,6 +2394,27 @@ public sealed class CopyMirrorService(
                 WarmingUp = true
             };
         }
+
+        TryLoadShadowStateForLead(id);
+    }
+
+    private void TryLoadShadowStateForLead(string leadPortfolioId)
+    {
+        try
+        {
+            using var scope = scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var json = db.CopyMirrorWatchlist
+                .AsNoTracking()
+                .Where(x => x.LeadPortfolioId == leadPortfolioId)
+                .Select(x => x.ShadowStateJson)
+                .FirstOrDefault();
+            TryApplyShadowState(leadPortfolioId, json);
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "CopyMirror load one shadow state failed lead={Lead}", leadPortfolioId);
+        }
     }
 
     private void DropShadowTracker(string leadPortfolioId)
@@ -2445,7 +2491,8 @@ public sealed class CopyMirrorService(
     {
         try
         {
-            var (orders, _) = await leadClient.GetOrderHistoryAsync(shadow.LeadPortfolioId, ct: ct);
+            var fullHistory = !shadow.HistoryReady;
+            var orders = await FetchShadowOrdersAsync(shadow, fullHistory, ct);
             lock (_gate)
             {
                 shadow.LastPollUtc = DateTime.UtcNow;
@@ -2453,31 +2500,67 @@ public sealed class CopyMirrorService(
                 shadow.FailStreak = 0;
             }
 
-            var chronological = orders.OrderBy(o => o.OrderTimeMs).ToList();
-            if (shadow.WarmingUp)
-            {
-                foreach (var order in chronological)
-                {
-                    shadow.Seen.TryAdd(order.Fingerprint, 0);
-                }
+            var chronological = orders
+                .GroupBy(o => o.Fingerprint, StringComparer.Ordinal)
+                .Select(g => g.First())
+                .OrderBy(o => o.OrderTimeMs)
+                .ThenBy(o => o.OrderUpdateTimeMs)
+                .ToList();
 
-                shadow.WarmingUp = false;
-                PushShadowEvent(
-                    shadow,
-                    "info",
-                    $"Shadow warm-up OK [{ShadowDisplay(shadow)}]: {shadow.Seen.Count} ordenes historicas marcadas (solo nuevas cuentan).");
-                return;
+            HashSet<string>? recorded = null;
+            if (fullHistory)
+            {
+                recorded = LoadRecordedShadowOrderKeys(shadow.LeadPortfolioId);
+                shadow.Seen.Clear();
+                shadow.OpenLong.Clear();
+                shadow.OpenShort.Clear();
+                shadow.ClosedCount = 0;
+                shadow.RealizedPnlUsdt = 0m;
+                shadow.FeesUsdt = 0m;
             }
 
             var quote = DefaultHubQuote();
+            var pending = new List<CopyMirrorEvent>();
+            var applied = 0;
             foreach (var order in chronological)
             {
-                if (!shadow.Seen.TryAdd(order.Fingerprint, 0))
+                if (!fullHistory && !shadow.Seen.TryAdd(order.Fingerprint, 0))
                 {
                     continue;
                 }
 
-                HandleShadowOrder(shadow, order, quote);
+                if (fullHistory)
+                {
+                    shadow.Seen.TryAdd(order.Fingerprint, 0);
+                }
+
+                var recordEvent = recorded is null || !recorded.Contains(ShadowOrderRecordKey(order));
+                var ev = HandleShadowOrder(shadow, order, quote, recordEvent);
+                if (ev is not null)
+                {
+                    pending.Add(ev);
+                }
+
+                applied++;
+            }
+
+            if (pending.Count > 0)
+            {
+                await PersistEventsBatchAsync(pending, ct);
+            }
+
+            shadow.WarmingUp = false;
+            shadow.HistoryReady = true;
+            PublishShadowLedger(shadow);
+            await PersistShadowStateAsync(shadow, ct);
+
+            if (fullHistory)
+            {
+                PushShadowEvent(
+                    shadow,
+                    "info",
+                    $"Shadow historial OK [{ShadowDisplay(shadow)}]: {chronological.Count} ordenes publicas, " +
+                    $"{applied} aplicadas, {shadow.ClosedCount} cierres, PnL {Fmt(shadow.RealizedPnlUsdt)} USDT.");
             }
         }
         catch (Exception ex)
@@ -2500,12 +2583,134 @@ public sealed class CopyMirrorService(
         }
     }
 
-    private void HandleShadowOrder(ShadowSession shadow, CopyLeadOrder order, decimal quoteUsdt)
+    private async Task<List<CopyLeadOrder>> FetchShadowOrdersAsync(
+        ShadowSession shadow,
+        bool fullHistory,
+        CancellationToken ct)
+    {
+        const int pageSize = 50;
+        const int maxPages = 80;
+        var all = new List<CopyLeadOrder>();
+        var fingerprints = new HashSet<string>(StringComparer.Ordinal);
+
+        for (var page = 1; page <= maxPages; page++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var pageOrders = await FetchShadowOrderPageWithRetryAsync(shadow.LeadPortfolioId, page, pageSize, ct);
+            if (pageOrders.Count == 0)
+            {
+                break;
+            }
+
+            var hitSeen = false;
+            foreach (var order in pageOrders)
+            {
+                if (fingerprints.Add(order.Fingerprint))
+                {
+                    all.Add(order);
+                }
+
+                if (!fullHistory && shadow.Seen.ContainsKey(order.Fingerprint))
+                {
+                    hitSeen = true;
+                }
+            }
+
+            if (!fullHistory && (hitSeen || pageOrders.Count < pageSize))
+            {
+                break;
+            }
+
+            if (fullHistory && pageOrders.Count < pageSize)
+            {
+                break;
+            }
+
+            await Task.Delay(350, ct);
+        }
+
+        return all;
+    }
+
+    private async Task<IReadOnlyList<CopyLeadOrder>> FetchShadowOrderPageWithRetryAsync(
+        string leadPortfolioId,
+        int pageNumber,
+        int pageSize,
+        CancellationToken ct)
+    {
+        Exception? last = null;
+        for (var attempt = 1; attempt <= 3; attempt++)
+        {
+            try
+            {
+                var (orders, _) = await leadClient.GetOrderHistoryAsync(
+                    leadPortfolioId,
+                    pageSize,
+                    ct,
+                    pageNumber);
+                return orders;
+            }
+            catch (Exception ex) when (attempt < 3)
+            {
+                last = ex;
+                await Task.Delay(400 * attempt, ct);
+            }
+        }
+
+        throw last ?? new InvalidOperationException("order-history shadow sin respuesta");
+    }
+
+    private HashSet<string> LoadRecordedShadowOrderKeys(string leadPortfolioId)
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        try
+        {
+            using var scope = scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var rows = db.CopyMirrorEvents
+                .AsNoTracking()
+                .Where(x =>
+                    x.LeadPortfolioId == leadPortfolioId &&
+                    x.Mode == "shadow" &&
+                    x.LeadOrderTimeMs != null &&
+                    x.Symbol != null)
+                .Select(x => new { x.Symbol, x.LeadOrderTimeMs, x.Action })
+                .ToList();
+            foreach (var row in rows)
+            {
+                keys.Add($"{row.Symbol}|{row.LeadOrderTimeMs}|{row.Action}");
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "CopyMirror shadow recorded keys failed lead={Lead}", leadPortfolioId);
+        }
+
+        return keys;
+    }
+
+    private static string ShadowOrderRecordKey(CopyLeadOrder order)
+    {
+        var settings = new CopyMirrorSettings { LongOnly = false, VenueMode = CopyMirrorVenueMode.Auto };
+        var action = TryMapLeadIntent(order, settings, out var intent, out _)
+            ? (intent.IsOpen ? "BUY" : "SELL")
+            : (order.Side ?? string.Empty).ToUpperInvariant();
+        return $"{order.Symbol}|{order.OrderTimeMs}|{action}";
+    }
+
+    private CopyMirrorEvent? HandleShadowOrder(
+        ShadowSession shadow,
+        CopyLeadOrder order,
+        decimal quoteUsdt,
+        bool recordEvent)
     {
         var detectUtc = DateTime.UtcNow;
         var detectDelayMs = order.OrderTimeMs > 0
             ? (int)Math.Max(0, (detectUtc - DateTimeOffset.FromUnixTimeMilliseconds(order.OrderTimeMs).UtcDateTime).TotalMilliseconds)
             : (int?)null;
+        var openedAt = order.OrderTimeMs > 0
+            ? DateTimeOffset.FromUnixTimeMilliseconds(order.OrderTimeMs).UtcDateTime
+            : detectUtc;
 
         var settings = new CopyMirrorSettings
         {
@@ -2514,20 +2719,13 @@ public sealed class CopyMirrorService(
         };
         if (!TryMapLeadIntent(order, settings, out var intent, out var skipReason))
         {
-            PushShadowEvent(
+            return EmitShadowOrderEvent(
                 shadow,
+                recordEvent,
                 "info",
                 $"[{ShadowDisplay(shadow)}] shadow omitido {order.Symbol} ({skipReason}).",
                 order.Symbol, null, order.ExecutedQty, order.AvgPrice, null,
                 order.OrderTimeMs, detectDelayMs);
-            return;
-        }
-
-        // Ordenes muy viejas: no abrir/cerrar paper (mismo umbral que mirror live).
-        const int maxShadowLagMs = 15 * 60 * 1000;
-        if (detectDelayMs is > maxShadowLagMs)
-        {
-            return;
         }
 
         var action = intent.IsOpen ? "BUY" : "SELL";
@@ -2537,25 +2735,25 @@ public sealed class CopyMirrorService(
         {
             if (order.AvgPrice <= 0m || quoteUsdt <= 0m)
             {
-                return;
+                return null;
             }
 
             if (book.TryGetValue(order.Symbol, out var existing) && existing.Qty > 0m)
             {
-                // Una entrada por simbolo/lado (igual que pool live).
-                PushShadowEvent(
+                return EmitShadowOrderEvent(
                     shadow,
+                    recordEvent,
                     "info",
-                    $"[{ShadowDisplay(shadow)}] shadow OPEN omitido {order.Symbol}: ya abierta.",
-                    order.Symbol, action, null, order.AvgPrice, quoteUsdt,
+                    $"[{ShadowDisplay(shadow)}] shadow OPEN add {intent.PositionSide} {order.Symbol} " +
+                    $"qty={Fmt(order.ExecutedQty)} @ {Fmt(order.AvgPrice)} (posicion paper ya abierta).",
+                    order.Symbol, action, order.ExecutedQty, order.AvgPrice, quoteUsdt,
                     order.OrderTimeMs, detectDelayMs);
-                return;
             }
 
             var qty = decimal.Round(quoteUsdt / order.AvgPrice, 8, MidpointRounding.AwayFromZero);
             if (qty <= 0m)
             {
-                return;
+                return null;
             }
 
             var openFee = decimal.Round(quoteUsdt * FuturesTakerFeeRate, 8, MidpointRounding.AwayFromZero);
@@ -2565,28 +2763,28 @@ public sealed class CopyMirrorService(
                 AvgEntry = order.AvgPrice,
                 OpenFeesUsdt = openFee,
                 QuoteUsdt = quoteUsdt,
-                OpenedAtUtc = DateTime.UtcNow
+                OpenedAtUtc = openedAt
             };
 
-            PushShadowEvent(
+            return EmitShadowOrderEvent(
                 shadow,
+                recordEvent,
                 "shadow",
                 $"[{ShadowDisplay(shadow)}] SHADOW OPEN {intent.PositionSide} {order.Symbol} " +
                 $"qty={Fmt(qty)} @ {Fmt(order.AvgPrice)} ~{Fmt(quoteUsdt)} USDT",
                 order.Symbol, action, qty, order.AvgPrice, quoteUsdt,
                 order.OrderTimeMs, detectDelayMs, feesUsdt: openFee, feeIsEstimated: true);
-            return;
         }
 
         if (!book.TryRemove(order.Symbol, out var lot) || lot.Qty <= 0m)
         {
-            PushShadowEvent(
+            return EmitShadowOrderEvent(
                 shadow,
+                recordEvent,
                 "info",
                 $"[{ShadowDisplay(shadow)}] shadow CLOSE sin open {order.Symbol}.",
                 order.Symbol, action, order.ExecutedQty, order.AvgPrice, null,
                 order.OrderTimeMs, detectDelayMs);
-            return;
         }
 
         var exitPrice = order.AvgPrice > 0m ? order.AvgPrice : lot.AvgEntry;
@@ -2599,14 +2797,259 @@ public sealed class CopyMirrorService(
         var pnl = decimal.Round(gross - fees, 4, MidpointRounding.AwayFromZero);
         var result = pnl > 0.005m ? "profit" : pnl < -0.005m ? "loss" : "breakeven";
 
-        PushShadowEvent(
+        shadow.ClosedCount++;
+        shadow.RealizedPnlUsdt += pnl;
+        shadow.FeesUsdt += fees;
+
+        return EmitShadowOrderEvent(
             shadow,
+            recordEvent,
             "shadow",
             $"[{ShadowDisplay(shadow)}] SHADOW CLOSE {intent.PositionSide} {order.Symbol} " +
             $"qty={Fmt(lot.Qty)} @ {Fmt(exitPrice)} → {result} {pnl:+0.##;-0.##;0} USDT",
             order.Symbol, action, lot.Qty, exitPrice, lot.QuoteUsdt,
             order.OrderTimeMs, detectDelayMs,
             realizedPnlUsdt: pnl, feesUsdt: fees, feeIsEstimated: true, pnlResult: result);
+    }
+
+    private CopyMirrorEvent? EmitShadowOrderEvent(
+        ShadowSession shadow,
+        bool recordEvent,
+        string kind,
+        string message,
+        string? symbol = null,
+        string? action = null,
+        decimal? qty = null,
+        decimal? price = null,
+        decimal? quoteUsdt = null,
+        long? leadOrderTimeMs = null,
+        int? detectDelayMs = null,
+        decimal? realizedPnlUsdt = null,
+        decimal? feesUsdt = null,
+        bool feeIsEstimated = false,
+        string? pnlResult = null)
+    {
+        if (!recordEvent)
+        {
+            return null;
+        }
+
+        var ev = BuildShadowEvent(
+            shadow, kind, message, symbol, action, qty, price, quoteUsdt,
+            leadOrderTimeMs, detectDelayMs, realizedPnlUsdt, feesUsdt, feeIsEstimated, pnlResult);
+        RememberEvent(ev);
+        return ev;
+    }
+
+    private void PublishShadowLedger(ShadowSession shadow)
+    {
+        _shadowPnlByLead[shadow.LeadPortfolioId] = new LeadTradeAccum
+        {
+            ClosedWithPnl = shadow.ClosedCount,
+            RealizedPnlUsdt = shadow.RealizedPnlUsdt,
+            FeesUsdt = shadow.FeesUsdt
+        };
+    }
+
+    private void LoadShadowStatesFromDb()
+    {
+        try
+        {
+            using var scope = scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var rows = db.CopyMirrorWatchlist
+                .AsNoTracking()
+                .Select(x => new { x.LeadPortfolioId, x.ShadowStateJson })
+                .ToList();
+            foreach (var row in rows)
+            {
+                TryApplyShadowState(row.LeadPortfolioId, row.ShadowStateJson);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "CopyMirror load shadow state failed");
+        }
+    }
+
+    private void TryApplyShadowState(string leadPortfolioId, string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return;
+        }
+
+        ShadowStateDto? dto;
+        try
+        {
+            dto = JsonSerializer.Deserialize<ShadowStateDto>(json);
+        }
+        catch
+        {
+            return;
+        }
+
+        if (dto is null)
+        {
+            return;
+        }
+
+        lock (_gate)
+        {
+            if (!_shadows.TryGetValue(leadPortfolioId, out var shadow))
+            {
+                return;
+            }
+
+            shadow.Seen.Clear();
+            foreach (var fp in dto.Seen)
+            {
+                if (!string.IsNullOrWhiteSpace(fp))
+                {
+                    shadow.Seen.TryAdd(fp, 0);
+                }
+            }
+
+            RestoreShadowBook(shadow.OpenLong, dto.OpenLong);
+            RestoreShadowBook(shadow.OpenShort, dto.OpenShort);
+            shadow.ClosedCount = Math.Max(0, dto.ClosedCount);
+            shadow.RealizedPnlUsdt = dto.RealizedPnlUsdt;
+            shadow.FeesUsdt = dto.FeesUsdt;
+            shadow.HistoryReady = dto.HistoryReady;
+            shadow.WarmingUp = !dto.HistoryReady;
+            if (shadow.HistoryReady)
+            {
+                PublishShadowLedger(shadow);
+            }
+        }
+    }
+
+    private static void RestoreShadowBook(
+        ConcurrentDictionary<string, ShadowLot> book,
+        Dictionary<string, ShadowLotDto>? source)
+    {
+        book.Clear();
+        if (source is null)
+        {
+            return;
+        }
+
+        foreach (var kv in source)
+        {
+            if (kv.Value.Qty <= 0m || string.IsNullOrWhiteSpace(kv.Key))
+            {
+                continue;
+            }
+
+            book[kv.Key] = new ShadowLot
+            {
+                Qty = kv.Value.Qty,
+                AvgEntry = kv.Value.AvgEntry,
+                OpenFeesUsdt = kv.Value.OpenFeesUsdt,
+                QuoteUsdt = kv.Value.QuoteUsdt,
+                OpenedAtUtc = kv.Value.OpenedAtUtc == default ? DateTime.UtcNow : kv.Value.OpenedAtUtc
+            };
+        }
+    }
+
+    private async Task PersistShadowStateAsync(ShadowSession shadow, CancellationToken ct)
+    {
+        try
+        {
+            var dto = new ShadowStateDto
+            {
+                HistoryReady = shadow.HistoryReady,
+                Seen = shadow.Seen.Keys.ToList(),
+                OpenLong = SnapshotShadowBook(shadow.OpenLong),
+                OpenShort = SnapshotShadowBook(shadow.OpenShort),
+                ClosedCount = shadow.ClosedCount,
+                RealizedPnlUsdt = shadow.RealizedPnlUsdt,
+                FeesUsdt = shadow.FeesUsdt
+            };
+            var json = JsonSerializer.Serialize(dto);
+            using var scope = scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            var row = await db.CopyMirrorWatchlist.FirstOrDefaultAsync(x => x.LeadPortfolioId == shadow.LeadPortfolioId, ct);
+            if (row is null)
+            {
+                return;
+            }
+
+            row.ShadowStateJson = json;
+            row.UpdatedAtUtc = DateTime.UtcNow;
+            await db.SaveChangesAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "CopyMirror persist shadow state failed lead={Lead}", shadow.LeadPortfolioId);
+        }
+    }
+
+    private static Dictionary<string, ShadowLotDto> SnapshotShadowBook(ConcurrentDictionary<string, ShadowLot> book)
+    {
+        var map = new Dictionary<string, ShadowLotDto>(StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in book)
+        {
+            if (kv.Value.Qty <= 0m)
+            {
+                continue;
+            }
+
+            map[kv.Key] = new ShadowLotDto
+            {
+                Qty = kv.Value.Qty,
+                AvgEntry = kv.Value.AvgEntry,
+                OpenFeesUsdt = kv.Value.OpenFeesUsdt,
+                QuoteUsdt = kv.Value.QuoteUsdt,
+                OpenedAtUtc = kv.Value.OpenedAtUtc
+            };
+        }
+
+        return map;
+    }
+
+    private async Task PersistEventsBatchAsync(IReadOnlyList<CopyMirrorEvent> events, CancellationToken ct)
+    {
+        if (events.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            using var scope = scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            foreach (var ev in events)
+            {
+                db.CopyMirrorEvents.Add(new CopyMirrorPersistedEvent
+                {
+                    Utc = ev.Utc,
+                    Kind = Trunc(ev.Kind, 24),
+                    Message = Trunc(ev.Message, 2000),
+                    LeadPortfolioId = Trunc(ev.LeadPortfolioId ?? string.Empty, 40),
+                    LeadNickname = Trunc(ev.LeadNickname ?? string.Empty, 120),
+                    Symbol = TruncNullable(ev.Symbol, 32),
+                    Action = TruncNullable(ev.Action, 16),
+                    Mode = TruncNullable(ev.Mode, 16),
+                    Qty = ev.Qty,
+                    Price = ev.Price,
+                    QuoteUsdt = ev.QuoteUsdt,
+                    LeadOrderTimeMs = ev.LeadOrderTimeMs,
+                    DetectDelayMs = ev.DetectDelayMs,
+                    ExecDelayMs = ev.ExecDelayMs,
+                    RealizedPnlUsdt = ev.RealizedPnlUsdt,
+                    FeesUsdt = ev.FeesUsdt,
+                    FeeIsEstimated = ev.FeeIsEstimated,
+                    PnlResult = TruncNullable(ev.PnlResult, 16)
+                });
+            }
+
+            await db.SaveChangesAsync(ct);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "CopyMirror persist shadow event batch failed count={Count}", events.Count);
+        }
     }
 
     private static string ShadowDisplay(ShadowSession shadow) =>
@@ -2630,7 +3073,29 @@ public sealed class CopyMirrorService(
         bool feeIsEstimated = false,
         string? pnlResult = null)
     {
-        var ev = new CopyMirrorEvent
+        var ev = BuildShadowEvent(
+            shadow, kind, message, symbol, action, qty, price, quoteUsdt,
+            leadOrderTimeMs, detectDelayMs, realizedPnlUsdt, feesUsdt, feeIsEstimated, pnlResult);
+        RememberEvent(ev);
+        _ = PersistEventAsync(ev);
+    }
+
+    private static CopyMirrorEvent BuildShadowEvent(
+        ShadowSession shadow,
+        string kind,
+        string message,
+        string? symbol = null,
+        string? action = null,
+        decimal? qty = null,
+        decimal? price = null,
+        decimal? quoteUsdt = null,
+        long? leadOrderTimeMs = null,
+        int? detectDelayMs = null,
+        decimal? realizedPnlUsdt = null,
+        decimal? feesUsdt = null,
+        bool feeIsEstimated = false,
+        string? pnlResult = null) =>
+        new()
         {
             Utc = DateTime.UtcNow,
             Kind = kind,
@@ -2650,9 +3115,6 @@ public sealed class CopyMirrorService(
             FeeIsEstimated = feeIsEstimated,
             PnlResult = pnlResult
         };
-        RememberEvent(ev);
-        _ = PersistEventAsync(ev);
-    }
 
     private CopyMirrorSessionStatus ToSessionStatus(MirrorSession s)
     {
@@ -2868,6 +3330,20 @@ public sealed class CopyMirrorService(
     private CopyMirrorTradeStats GetShadowTradeStats(string leadPortfolioId)
     {
         var id = leadPortfolioId.Trim();
+        lock (_gate)
+        {
+            if (_shadows.TryGetValue(id, out var shadow) && shadow.HistoryReady)
+            {
+                return new CopyMirrorTradeStats
+                {
+                    LeadPortfolioId = id,
+                    ClosedCount = shadow.ClosedCount,
+                    RealizedPnlUsdt = shadow.RealizedPnlUsdt,
+                    FeesUsdt = shadow.FeesUsdt
+                };
+            }
+        }
+
         if (_shadowPnlByLead.TryGetValue(id, out var acc))
         {
             return new CopyMirrorTradeStats

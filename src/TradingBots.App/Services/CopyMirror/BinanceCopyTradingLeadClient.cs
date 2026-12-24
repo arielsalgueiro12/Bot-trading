@@ -20,7 +20,8 @@ public interface IBinanceCopyTradingLeadClient
     Task<(IReadOnlyList<CopyLeadOrder> Orders, int ElapsedMs)> GetOrderHistoryAsync(
         string portfolioId,
         int pageSize = 30,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        int pageNumber = 1);
 
     Task<bool> IsSpotSymbolAsync(string symbol, CancellationToken ct = default);
 }
@@ -108,13 +109,14 @@ public sealed class BinanceCopyTradingLeadClient(HttpClient httpClient, ILogger<
     public async Task<(IReadOnlyList<CopyLeadOrder> Orders, int ElapsedMs)> GetOrderHistoryAsync(
         string portfolioId,
         int pageSize = 30,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        int pageNumber = 1)
     {
         EnsureBrowserHeaders();
         var payload = new
         {
             portfolioId,
-            pageNumber = 1,
+            pageNumber = Math.Max(1, pageNumber),
             pageSize = Math.Clamp(pageSize, 1, 50)
         };
 

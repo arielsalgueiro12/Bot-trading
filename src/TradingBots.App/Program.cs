@@ -637,6 +637,9 @@ using (var scope = app.Services.CreateScope())
             CREATE INDEX IF NOT EXISTS "IX_CopyMirrorWatchlist_Priority"
             ON "CopyMirrorWatchlist"("Priority");
             """);
+        await db.Database.ExecuteSqlRawAsync("""
+            ALTER TABLE "CopyMirrorWatchlist" ADD COLUMN IF NOT EXISTS "ShadowStateJson" text NOT NULL DEFAULT '';
+            """);
     }
 
     if (db.Database.IsSqlite())
@@ -765,6 +768,15 @@ using (var scope = app.Services.CreateScope())
                 """);
         }
         catch (SqliteException)
+        {
+        }
+
+        try
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                """ALTER TABLE CopyMirrorWatchlist ADD COLUMN ShadowStateJson TEXT NOT NULL DEFAULT '';""");
+        }
+        catch (SqliteException ex) when (ex.Message.Contains("duplicate column", StringComparison.OrdinalIgnoreCase))
         {
         }
     }

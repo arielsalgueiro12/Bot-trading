@@ -187,6 +187,7 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             entity.Property(x => x.LeadPortfolioId).HasMaxLength(40);
             entity.Property(x => x.Nickname).HasMaxLength(120);
             entity.Property(x => x.Notes).HasMaxLength(500);
+            entity.Property(x => x.ShadowStateJson).HasColumnType("text");
             entity.HasIndex(x => x.Priority);
         });
 
