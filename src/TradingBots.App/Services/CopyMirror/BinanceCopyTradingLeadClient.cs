@@ -24,6 +24,7 @@ public interface IBinanceCopyTradingLeadClient
         int pageNumber = 1);
 
     Task<bool> IsSpotSymbolAsync(string symbol, CancellationToken ct = default);
+    Task<bool> IsFuturesSymbolAsync(string symbol, CancellationToken ct = default);
 }
 
 public sealed class BinanceCopyTradingLeadClient(HttpClient httpClient, ILogger<BinanceCopyTradingLeadClient> logger)
@@ -32,7 +33,11 @@ public sealed class BinanceCopyTradingLeadClient(HttpClient httpClient, ILogger<
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
     private const string Base = "https://www.binance.com/bapi/futures/v1/friendly/future/copy-trade";
     private const string SpotExchangeInfo = "https://api.binance.com/api/v3/exchangeInfo";
+    private const string FuturesExchangeInfo = "https://fapi.binance.com/fapi/v1/exchangeInfo";
     private readonly ConcurrentDictionary<string, bool> _spotSymbolCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _futuresSymbols = new(StringComparer.OrdinalIgnoreCase);
+    private DateTime _futuresSymbolsUtc = DateTime.MinValue;
+    private readonly SemaphoreSlim _futuresSymbolsGate = new(1, 1);
 
     public async Task<IReadOnlyList<CopyLeadSummary>> GetLeaderboardAsync(
         string timeRange = "30D",
@@ -195,6 +200,80 @@ public sealed class BinanceCopyTradingLeadClient(HttpClient httpClient, ILogger<
             logger.LogDebug(ex, "Spot symbol check failed for {Symbol}", key);
             _spotSymbolCache[key] = false;
             return false;
+        }
+    }
+
+    public async Task<bool> IsFuturesSymbolAsync(string symbol, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(symbol))
+        {
+            return false;
+        }
+
+        await EnsureFuturesSymbolsAsync(ct);
+        lock (_futuresSymbols)
+        {
+            return _futuresSymbols.Contains(symbol.Trim());
+        }
+    }
+
+    private async Task EnsureFuturesSymbolsAsync(CancellationToken ct)
+    {
+        if (_futuresSymbols.Count > 0 && DateTime.UtcNow - _futuresSymbolsUtc < TimeSpan.FromMinutes(30))
+        {
+            return;
+        }
+
+        await _futuresSymbolsGate.WaitAsync(ct);
+        try
+        {
+            if (_futuresSymbols.Count > 0 && DateTime.UtcNow - _futuresSymbolsUtc < TimeSpan.FromMinutes(30))
+            {
+                return;
+            }
+
+            using var response = await httpClient.GetAsync(FuturesExchangeInfo, ct);
+            response.EnsureSuccessStatusCode();
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+            if (!doc.RootElement.TryGetProperty("symbols", out var symbols) ||
+                symbols.ValueKind != JsonValueKind.Array)
+            {
+                throw new InvalidOperationException("futures exchangeInfo sin symbols");
+            }
+
+            var next = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in symbols.EnumerateArray())
+            {
+                var name = ReadString(item, "symbol");
+                var status = ReadString(item, "status");
+                if (!string.IsNullOrWhiteSpace(name) &&
+                    (string.IsNullOrWhiteSpace(status) ||
+                     string.Equals(status, "TRADING", StringComparison.OrdinalIgnoreCase)))
+                {
+                    next.Add(name);
+                }
+            }
+
+            if (next.Count == 0)
+            {
+                throw new InvalidOperationException("futures exchangeInfo vacio");
+            }
+
+            lock (_futuresSymbols)
+            {
+                _futuresSymbols.Clear();
+                foreach (var name in next)
+                {
+                    _futuresSymbols.Add(name);
+                }
+            }
+
+            _futuresSymbolsUtc = DateTime.UtcNow;
+        }
+        finally
+        {
+            _futuresSymbolsGate.Release();
         }
     }
 

@@ -63,6 +63,7 @@ public sealed class CopyMirrorService(
     private readonly Dictionary<string, ShadowSession> _shadows = new(StringComparer.Ordinal);
     private int _shadowRoundRobin;
     private const int ShadowPollBatchSize = 2;
+    private const int ShadowHistoryVersion = 2;
 
     private sealed class LeadTradeAccum
     {
@@ -81,6 +82,7 @@ public sealed class CopyMirrorService(
         public ConcurrentDictionary<string, ShadowLot> OpenShort { get; } = new(StringComparer.OrdinalIgnoreCase);
         public bool WarmingUp { get; set; } = true;
         public bool HistoryReady { get; set; }
+        public int HistoryVersion { get; set; }
         public int ClosedCount { get; set; }
         public decimal RealizedPnlUsdt { get; set; }
         public decimal FeesUsdt { get; set; }
@@ -101,6 +103,7 @@ public sealed class CopyMirrorService(
     private sealed class ShadowStateDto
     {
         public bool HistoryReady { get; set; }
+        public int HistoryVersion { get; set; }
         public List<string> Seen { get; set; } = [];
         public Dictionary<string, ShadowLotDto> OpenLong { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, ShadowLotDto> OpenShort { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -1000,7 +1003,7 @@ public sealed class CopyMirrorService(
             if (shadowCount > 0)
             {
                 PushHubEventStandalone("info",
-                    $"Shadow watchlist: {shadowCount} lead(s) en paper (recogen historial y ops nuevas del lead, sin ejecutar).");
+                    $"Shadow watchlist: {shadowCount} lead(s) en paper (solo historial Futures, sin ejecutar).");
             }
         }
         catch (Exception ex)
@@ -2491,7 +2494,7 @@ public sealed class CopyMirrorService(
     {
         try
         {
-            var fullHistory = !shadow.HistoryReady;
+            var fullHistory = !shadow.HistoryReady || shadow.HistoryVersion < ShadowHistoryVersion;
             var orders = await FetchShadowOrdersAsync(shadow, fullHistory, ct);
             lock (_gate)
             {
@@ -2534,6 +2537,11 @@ public sealed class CopyMirrorService(
                     shadow.Seen.TryAdd(order.Fingerprint, 0);
                 }
 
+                if (!await leadClient.IsFuturesSymbolAsync(order.Symbol, ct))
+                {
+                    continue;
+                }
+
                 var recordEvent = recorded is null || !recorded.Contains(ShadowOrderRecordKey(order));
                 var ev = HandleShadowOrder(shadow, order, quote, recordEvent);
                 if (ev is not null)
@@ -2551,6 +2559,7 @@ public sealed class CopyMirrorService(
 
             shadow.WarmingUp = false;
             shadow.HistoryReady = true;
+            shadow.HistoryVersion = ShadowHistoryVersion;
             PublishShadowLedger(shadow);
             await PersistShadowStateAsync(shadow, ct);
 
@@ -2559,7 +2568,7 @@ public sealed class CopyMirrorService(
                 PushShadowEvent(
                     shadow,
                     "info",
-                    $"Shadow historial OK [{ShadowDisplay(shadow)}]: {chronological.Count} ordenes publicas, " +
+                    $"Shadow historial Futures OK [{ShadowDisplay(shadow)}]: {chronological.Count} ordenes, " +
                     $"{applied} aplicadas, {shadow.ClosedCount} cierres, PnL {Fmt(shadow.RealizedPnlUsdt)} USDT.");
             }
         }
@@ -2626,7 +2635,7 @@ public sealed class CopyMirrorService(
                 break;
             }
 
-            await Task.Delay(350, ct);
+            await Task.Delay(700, ct);
         }
 
         return all;
@@ -2691,7 +2700,7 @@ public sealed class CopyMirrorService(
 
     private static string ShadowOrderRecordKey(CopyLeadOrder order)
     {
-        var settings = new CopyMirrorSettings { LongOnly = false, VenueMode = CopyMirrorVenueMode.Auto };
+        var settings = new CopyMirrorSettings { LongOnly = false, VenueMode = CopyMirrorVenueMode.FuturesOnly };
         var action = TryMapLeadIntent(order, settings, out var intent, out _)
             ? (intent.IsOpen ? "BUY" : "SELL")
             : (order.Side ?? string.Empty).ToUpperInvariant();
@@ -2715,7 +2724,7 @@ public sealed class CopyMirrorService(
         var settings = new CopyMirrorSettings
         {
             LongOnly = false,
-            VenueMode = CopyMirrorVenueMode.Auto
+            VenueMode = CopyMirrorVenueMode.FuturesOnly
         };
         if (!TryMapLeadIntent(order, settings, out var intent, out var skipReason))
         {
@@ -2916,7 +2925,8 @@ public sealed class CopyMirrorService(
             shadow.RealizedPnlUsdt = dto.RealizedPnlUsdt;
             shadow.FeesUsdt = dto.FeesUsdt;
             shadow.HistoryReady = dto.HistoryReady;
-            shadow.WarmingUp = !dto.HistoryReady;
+            shadow.HistoryVersion = dto.HistoryVersion;
+            shadow.WarmingUp = !dto.HistoryReady || dto.HistoryVersion < ShadowHistoryVersion;
             if (shadow.HistoryReady)
             {
                 PublishShadowLedger(shadow);
@@ -2959,6 +2969,7 @@ public sealed class CopyMirrorService(
             var dto = new ShadowStateDto
             {
                 HistoryReady = shadow.HistoryReady,
+                HistoryVersion = shadow.HistoryVersion,
                 Seen = shadow.Seen.Keys.ToList(),
                 OpenLong = SnapshotShadowBook(shadow.OpenLong),
                 OpenShort = SnapshotShadowBook(shadow.OpenShort),
