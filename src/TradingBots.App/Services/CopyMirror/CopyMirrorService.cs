@@ -83,6 +83,9 @@ public sealed class CopyMirrorService(
         public bool WarmingUp { get; set; } = true;
         public bool HistoryReady { get; set; }
         public int HistoryVersion { get; set; }
+        public int HistoryNextPage { get; set; } = 1;
+        public bool HistoryFetchComplete { get; set; }
+        public List<CopyLeadOrder> HistoryBuffer { get; } = [];
         public int ClosedCount { get; set; }
         public decimal RealizedPnlUsdt { get; set; }
         public decimal FeesUsdt { get; set; }
@@ -2495,12 +2498,33 @@ public sealed class CopyMirrorService(
         try
         {
             var fullHistory = !shadow.HistoryReady || shadow.HistoryVersion < ShadowHistoryVersion;
-            var orders = await FetchShadowOrdersAsync(shadow, fullHistory, ct);
-            lock (_gate)
+            List<CopyLeadOrder> orders;
+            if (fullHistory)
             {
-                shadow.LastPollUtc = DateTime.UtcNow;
-                shadow.LastError = string.Empty;
-                shadow.FailStreak = 0;
+                var complete = await FetchShadowHistoryChunkAsync(shadow, ct);
+                lock (_gate)
+                {
+                    shadow.LastPollUtc = DateTime.UtcNow;
+                    shadow.LastError = string.Empty;
+                    shadow.FailStreak = 0;
+                }
+
+                if (!complete)
+                {
+                    return;
+                }
+
+                orders = shadow.HistoryBuffer.ToList();
+            }
+            else
+            {
+                orders = await FetchShadowOrdersAsync(shadow, fullHistory: false, ct);
+                lock (_gate)
+                {
+                    shadow.LastPollUtc = DateTime.UtcNow;
+                    shadow.LastError = string.Empty;
+                    shadow.FailStreak = 0;
+                }
             }
 
             var chronological = orders
@@ -2560,6 +2584,9 @@ public sealed class CopyMirrorService(
             shadow.WarmingUp = false;
             shadow.HistoryReady = true;
             shadow.HistoryVersion = ShadowHistoryVersion;
+            shadow.HistoryFetchComplete = true;
+            shadow.HistoryBuffer.Clear();
+            shadow.HistoryNextPage = 1;
             PublishShadowLedger(shadow);
             await PersistShadowStateAsync(shadow, ct);
 
@@ -2590,6 +2617,67 @@ public sealed class CopyMirrorService(
             logger.LogWarning(ex, "CopyMirror shadow poll failed lead={Lead} streak={Streak}",
                 shadow.LeadPortfolioId, streak);
         }
+    }
+
+    private async Task<bool> FetchShadowHistoryChunkAsync(ShadowSession shadow, CancellationToken ct)
+    {
+        const int pageSize = 50;
+        const int maxPages = 80;
+        const int pagesPerPoll = 3;
+
+        if (shadow.HistoryFetchComplete)
+        {
+            return true;
+        }
+
+        if (shadow.HistoryNextPage <= 1)
+        {
+            shadow.HistoryBuffer.Clear();
+            shadow.HistoryNextPage = 1;
+        }
+
+        var fingerprints = shadow.HistoryBuffer
+            .Select(o => o.Fingerprint)
+            .ToHashSet(StringComparer.Ordinal);
+
+        for (var i = 0; i < pagesPerPoll && shadow.HistoryNextPage <= maxPages; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var pageOrders = await FetchShadowOrderPageWithRetryAsync(
+                shadow.LeadPortfolioId,
+                shadow.HistoryNextPage,
+                pageSize,
+                ct);
+            if (pageOrders.Count == 0)
+            {
+                shadow.HistoryFetchComplete = true;
+                break;
+            }
+
+            foreach (var order in pageOrders)
+            {
+                if (fingerprints.Add(order.Fingerprint))
+                {
+                    shadow.HistoryBuffer.Add(order);
+                }
+            }
+
+            shadow.HistoryNextPage++;
+            if (pageOrders.Count < pageSize)
+            {
+                shadow.HistoryFetchComplete = true;
+                break;
+            }
+
+            await Task.Delay(1200, ct);
+        }
+
+        if (shadow.HistoryNextPage > maxPages)
+        {
+            shadow.HistoryFetchComplete = true;
+        }
+
+        return shadow.HistoryFetchComplete;
     }
 
     private async Task<List<CopyLeadOrder>> FetchShadowOrdersAsync(
@@ -2648,7 +2736,7 @@ public sealed class CopyMirrorService(
         CancellationToken ct)
     {
         Exception? last = null;
-        for (var attempt = 1; attempt <= 3; attempt++)
+        for (var attempt = 1; attempt <= 6; attempt++)
         {
             try
             {
@@ -2659,10 +2747,12 @@ public sealed class CopyMirrorService(
                     pageNumber);
                 return orders;
             }
-            catch (Exception ex) when (attempt < 3)
+            catch (Exception ex) when (attempt < 6)
             {
                 last = ex;
-                await Task.Delay(400 * attempt, ct);
+                var busy = IsBinanceBusy(ex.Message) ||
+                           ex.Message.Contains("Too many requests", StringComparison.OrdinalIgnoreCase);
+                await Task.Delay(busy ? 5000 * attempt : 800 * attempt, ct);
             }
         }
 
