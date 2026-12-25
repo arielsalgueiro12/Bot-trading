@@ -909,6 +909,23 @@ app.MapPost("/api/copy-mirror/demote", (
     }
 });
 
+app.MapPost("/api/copy-mirror/force-close", async (
+    string leadPortfolioId,
+    TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror,
+    IServiceScopeFactory scopeFactory) =>
+{
+    try
+    {
+        using var scope = scopeFactory.CreateScope();
+        await mirror.ForceCloseLeadAsync(leadPortfolioId, scope.ServiceProvider);
+        return Results.Ok(new { status = mirror.GetStatus(), rankings = mirror.GetLeadRankings() });
+    }
+    catch (Exception ex)
+    {
+        return Results.BadRequest(new { error = ex.Message });
+    }
+});
+
 app.MapPost("/api/copy-mirror/rotate", (
     TradingBots.App.Services.CopyMirror.CopyMirrorSettings? request,
     TradingBots.App.Services.CopyMirror.ICopyMirrorService mirror,

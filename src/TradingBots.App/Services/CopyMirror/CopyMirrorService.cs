@@ -28,6 +28,8 @@ public interface ICopyMirrorService
     IReadOnlyList<CopyMirrorLeadRanking> GetLeadRankings();
     void PromoteFromWatchlist(string leadPortfolioId, CopyMirrorSettings template);
     void DemoteLead(string leadPortfolioId);
+    /// <summary>Cierra a mercado las posiciones reales del lead, o aplana su libro shadow.</summary>
+    Task ForceCloseLeadAsync(string leadPortfolioId, IServiceProvider scopedServices, CancellationToken ct = default);
     CopyMirrorRotateResult RotateWorst(int count = 1, CopyMirrorSettings? promoteTemplate = null);
     Task<IReadOnlyList<CopyLeadSummary>> GetLeaderboardAsync(
         string dataType = "PNL",
@@ -566,6 +568,201 @@ public sealed class CopyMirrorService(
         {
             EnsureShadowTracker(id, watch.Nickname);
         }
+    }
+
+    public async Task ForceCloseLeadAsync(
+        string leadPortfolioId,
+        IServiceProvider scopedServices,
+        CancellationToken ct = default)
+    {
+        var id = NormalizeLeadId(leadPortfolioId);
+        MirrorSession? session = null;
+        ShadowSession? shadow = null;
+        List<(string Symbol, string Side, string Venue, decimal Qty, LotBasis Basis)> liveLots = [];
+        lock (_gate)
+        {
+            if (_sessions.TryGetValue(id, out var live) && live.Settings.Enabled)
+            {
+                session = live;
+                foreach (var kv in live.OpenFutLong)
+                {
+                    if (kv.Value > 0m && live.FutLongBasis.TryGetValue(kv.Key, out var b))
+                    {
+                        liveLots.Add((kv.Key, "LONG", "Futures", kv.Value, b));
+                    }
+                }
+
+                foreach (var kv in live.OpenFutShort)
+                {
+                    if (kv.Value > 0m && live.FutShortBasis.TryGetValue(kv.Key, out var b))
+                    {
+                        liveLots.Add((kv.Key, "SHORT", "Futures", kv.Value, b));
+                    }
+                }
+
+                foreach (var kv in live.OpenQty)
+                {
+                    if (kv.Value > 0m && live.SpotBasis.TryGetValue(kv.Key, out var b))
+                    {
+                        liveLots.Add((kv.Key, "LONG", "Spot", kv.Value, b));
+                    }
+                }
+            }
+            else
+            {
+                _shadows.TryGetValue(id, out shadow);
+            }
+        }
+
+        if (session is not null)
+        {
+            if (liveLots.Count == 0)
+            {
+                PushHubEvent(session, "info", $"[{DisplayName(session)}] FORCE-CLOSE: no habia posiciones reales abiertas.");
+                return;
+            }
+
+            var spotExec = scopedServices.GetRequiredService<IBinanceTradeExecutionService>();
+            var futExec = scopedServices.GetRequiredService<IBinanceFuturesExecutionService>();
+            foreach (var lot in liveLots)
+            {
+                ct.ThrowIfCancellationRequested();
+                await ForceCloseLiveLotAsync(session, lot.Symbol, lot.Side, lot.Venue, lot.Qty, lot.Basis, spotExec, futExec, ct);
+            }
+
+            return;
+        }
+
+        if (shadow is null)
+        {
+            throw new InvalidOperationException("Ese lead no esta activo ni en shadow.");
+        }
+
+        await ForceCloseShadowAsync(shadow, scopedServices, ct);
+    }
+
+    private async Task ForceCloseLiveLotAsync(
+        MirrorSession session,
+        string symbol,
+        string positionSide,
+        string venue,
+        decimal qty,
+        LotBasis basis,
+        IBinanceTradeExecutionService spotExec,
+        IBinanceFuturesExecutionService futExec,
+        CancellationToken ct)
+    {
+        var isShort = positionSide == "SHORT";
+        if (venue == "Spot")
+        {
+            var fill = await spotExec.MarketSellAsync(symbol, qty, botId: null, ct);
+            if (fill is null || fill.ExecutedQuantity <= 0m)
+            {
+                throw new InvalidOperationException(
+                    $"FORCE-CLOSE Spot {symbol} falló: {spotExec.GetLastExecutionError()}");
+            }
+
+            var (pnl, fees, result, feeEst) =
+                ResolveClosePnl(isShort: false, fill.ExecutedQuantity, fill.AveragePrice, basis, fill);
+            BookClear(session.OpenQty, session.SpotBasis, symbol);
+            PersistOpenPositions(session);
+            Interlocked.Increment(ref session.MirroredSells);
+            PushHubEvent(session, "executed",
+                FormatCloseMessage(session, "FORCE-CLOSE Spot", symbol, fill, pnl, fees, result, feeEst),
+                symbol, "SELL", "live", fill.ExecutedQuantity, fill.AveragePrice, null,
+                realizedPnlUsdt: pnl, feesUsdt: fees > 0m ? fees : null,
+                feeIsEstimated: feeEst, pnlResult: result);
+            return;
+        }
+
+        var futFill = await futExec.MarketPositionAsync(
+            symbol,
+            positionSide,
+            open: false,
+            quoteUsdtOrCloseQty: qty,
+            quoteIsNotional: false,
+            leverage: session.Settings.FuturesLeverage,
+            ct);
+        if (futFill is null || futFill.ExecutedQuantity <= 0m)
+        {
+            throw new InvalidOperationException(
+                $"FORCE-CLOSE Futures {positionSide} {symbol} falló: {futExec.GetLastExecutionError()}");
+        }
+
+        var book = isShort ? session.OpenFutShort : session.OpenFutLong;
+        var basisBook = isShort ? session.FutShortBasis : session.FutLongBasis;
+        var (futPnl, futFees, futResult, futFeeEst) =
+            ResolveClosePnl(isShort, futFill.ExecutedQuantity, futFill.AveragePrice, basis, futFill);
+        BookClear(book, basisBook, symbol);
+        PersistOpenPositions(session);
+        Interlocked.Increment(ref session.MirroredSells);
+        PushHubEvent(session, "executed",
+            FormatCloseMessage(session, $"FORCE-CLOSE Futures {positionSide}", symbol, futFill, futPnl, futFees, futResult, futFeeEst),
+            symbol, "SELL", "live", futFill.ExecutedQuantity, futFill.AveragePrice, null,
+            realizedPnlUsdt: futPnl, feesUsdt: futFees > 0m ? futFees : null,
+            feeIsEstimated: futFeeEst, pnlResult: futResult);
+    }
+
+    private async Task ForceCloseShadowAsync(
+        ShadowSession shadow,
+        IServiceProvider scopedServices,
+        CancellationToken ct)
+    {
+        var futExec = scopedServices.GetRequiredService<IBinanceFuturesExecutionService>();
+        var lots = new List<(string Symbol, string Side, ShadowLot Lot)>();
+        lock (_gate)
+        {
+            foreach (var kv in shadow.OpenLong)
+            {
+                if (kv.Value.Qty > 0m)
+                {
+                    lots.Add((kv.Key, "LONG", kv.Value));
+                }
+            }
+
+            foreach (var kv in shadow.OpenShort)
+            {
+                if (kv.Value.Qty > 0m)
+                {
+                    lots.Add((kv.Key, "SHORT", kv.Value));
+                }
+            }
+        }
+
+        if (lots.Count == 0)
+        {
+            PushShadowEvent(shadow, "info", $"[{ShadowDisplay(shadow)}] FORCE-CLOSE shadow: no habia posiciones paper.");
+            return;
+        }
+
+        foreach (var lot in lots)
+        {
+            ct.ThrowIfCancellationRequested();
+            var mark = await futExec.GetMarkPriceAsync(lot.Symbol, ct);
+            var exit = mark > 0m ? mark : lot.Lot.AvgEntry;
+            var closeNotional = lot.Lot.Qty * exit;
+            var closeFee = decimal.Round(closeNotional * FuturesTakerFeeRate, 8, MidpointRounding.AwayFromZero);
+            var fees = decimal.Round(lot.Lot.OpenFeesUsdt + closeFee, 8, MidpointRounding.AwayFromZero);
+            var isShort = lot.Side == "SHORT";
+            var gross = isShort ? (lot.Lot.AvgEntry - exit) * lot.Lot.Qty : (exit - lot.Lot.AvgEntry) * lot.Lot.Qty;
+            var pnl = decimal.Round(gross - fees, 4, MidpointRounding.AwayFromZero);
+            var result = pnl > 0.005m ? "profit" : pnl < -0.005m ? "loss" : "breakeven";
+            var book = isShort ? shadow.OpenShort : shadow.OpenLong;
+            book.TryRemove(lot.Symbol, out _);
+            shadow.ClosedCount++;
+            shadow.RealizedPnlUsdt += pnl;
+            shadow.FeesUsdt += fees;
+            PushShadowEvent(
+                shadow,
+                "shadow",
+                $"[{ShadowDisplay(shadow)}] FORCE-CLOSE shadow {lot.Side} {lot.Symbol} " +
+                $"qty={Fmt(lot.Lot.Qty)} @ {Fmt(exit)} → {result} {pnl:+0.##;-0.##;0} USDT",
+                lot.Symbol, "SELL", lot.Lot.Qty, exit, lot.Lot.QuoteUsdt,
+                realizedPnlUsdt: pnl, feesUsdt: fees, feeIsEstimated: true, pnlResult: result);
+        }
+
+        PublishShadowLedger(shadow);
+        await PersistShadowStateAsync(shadow, ct);
     }
 
     public CopyMirrorRotateResult RotateWorst(int count = 1, CopyMirrorSettings? promoteTemplate = null)
