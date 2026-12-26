@@ -1289,6 +1289,9 @@ public sealed class CopyMirrorService(
                 E = b?.AvgEntry ?? 0m,
                 F = b?.OpenFeesUsdt ?? 0m,
                 S = b?.SlotId is { } sid && sid != Guid.Empty ? sid.ToString("N") : null,
+                X = b?.ExtraSlotIds.Count > 0
+                    ? b.ExtraSlotIds.Where(id => id != Guid.Empty).Select(id => id.ToString("N")).ToList()
+                    : null,
                 T = b?.OpenedAtUtc is { } at ? new DateTimeOffset(at).ToUnixTimeMilliseconds() : null
             };
         }
@@ -1382,9 +1385,37 @@ public sealed class CopyMirrorService(
                 AvgEntry = e,
                 OpenFeesUsdt = f,
                 SlotId = slot,
+                ExtraSlotIds = ReadLotGuidList(item.Value, "X", "x"),
                 OpenedAtUtc = openedAt
             };
         }
+    }
+
+    private static List<Guid> ReadLotGuidList(JsonElement obj, string a, string b)
+    {
+        var ids = new List<Guid>();
+        foreach (var key in new[] { a, b })
+        {
+            if (!obj.TryGetProperty(key, out var v) || v.ValueKind != JsonValueKind.Array)
+            {
+                continue;
+            }
+
+            foreach (var item in v.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String &&
+                    Guid.TryParse(item.GetString(), out var g) &&
+                    g != Guid.Empty &&
+                    !ids.Contains(g))
+                {
+                    ids.Add(g);
+                }
+            }
+
+            break;
+        }
+
+        return ids;
     }
 
     private static Guid ReadLotGuid(JsonElement obj, string a, string b)
@@ -1445,7 +1476,33 @@ public sealed class CopyMirrorService(
             return;
         }
 
-        // Pool: 1 entrada por simbolo/lado (sin refuerzo).
+        // Cada OPEN/refuerzo ocupa su propio slot; el libro suma qty y media de entrada.
+        if (book.TryGetValue(symbol, out var prevQty) && prevQty > 0m &&
+            basis.TryGetValue(symbol, out var prev))
+        {
+            var newQty = prevQty + fillQty;
+            var avg = newQty > 0m
+                ? ((prev.AvgEntry * prevQty) + (fillPrice * fillQty)) / newQty
+                : fillPrice;
+            if (slotId != Guid.Empty &&
+                slotId != prev.SlotId &&
+                !prev.ExtraSlotIds.Contains(slotId))
+            {
+                prev.ExtraSlotIds.Add(slotId);
+            }
+
+            book[symbol] = newQty;
+            basis[symbol] = new LotBasis
+            {
+                AvgEntry = avg,
+                OpenFeesUsdt = prev.OpenFeesUsdt + Math.Max(0m, openFeeUsdt),
+                SlotId = prev.SlotId != Guid.Empty ? prev.SlotId : slotId,
+                ExtraSlotIds = prev.ExtraSlotIds,
+                OpenedAtUtc = prev.OpenedAtUtc == default ? openedAtUtc : prev.OpenedAtUtc
+            };
+            return;
+        }
+
         book[symbol] = fillQty;
         basis[symbol] = new LotBasis
         {
@@ -1462,13 +1519,35 @@ public sealed class CopyMirrorService(
         string symbol)
     {
         book.TryRemove(symbol, out _);
-        if (basis.TryRemove(symbol, out var b) && b.SlotId != Guid.Empty)
+        if (!basis.TryRemove(symbol, out var b))
         {
-            ReleaseSlot(b.SlotId);
-            return b.SlotId;
+            return null;
         }
 
-        return null;
+        Guid? first = null;
+        foreach (var id in EnumerateLotSlots(b))
+        {
+            ReleaseSlot(id);
+            first ??= id;
+        }
+
+        return first;
+    }
+
+    private static IEnumerable<Guid> EnumerateLotSlots(LotBasis basis)
+    {
+        if (basis.SlotId != Guid.Empty)
+        {
+            yield return basis.SlotId;
+        }
+
+        foreach (var id in basis.ExtraSlotIds)
+        {
+            if (id != Guid.Empty && id != basis.SlotId)
+            {
+                yield return id;
+            }
+        }
     }
 
     private static (decimal? pnl, decimal fees, string? result, bool feeEstimated) ResolveClosePnl(
@@ -1510,6 +1589,7 @@ public sealed class CopyMirrorService(
         public decimal AvgEntry { get; init; }
         public decimal OpenFeesUsdt { get; init; }
         public Guid SlotId { get; set; }
+        public List<Guid> ExtraSlotIds { get; set; } = [];
         public DateTime OpenedAtUtc { get; init; } = DateTime.UtcNow;
     }
 
@@ -1519,6 +1599,7 @@ public sealed class CopyMirrorService(
         public decimal E { get; set; }
         public decimal F { get; set; }
         public string? S { get; set; }
+        public List<string>? X { get; set; }
         public long? T { get; set; }
     }
 
@@ -1935,13 +2016,6 @@ public sealed class CopyMirrorService(
         slotId = Guid.Empty;
         quoteUsdt = 0m;
         skipReason = string.Empty;
-        if (HasOpenLot(session, symbol, positionSide, venue))
-        {
-            skipReason =
-                $"ya hay {positionSide} en {symbol}; no se refuerza " +
-                $"(1 entrada por simbolo/lado).";
-            return false;
-        }
 
         lock (_gate)
         {
@@ -2360,6 +2434,7 @@ public sealed class CopyMirrorService(
 
         if (intent.IsOpen)
         {
+            var adding = HasOpenLot(session, order.Symbol, intent.PositionSide, MirrorVenue.Futures);
             var slotId = reservedSlot ?? Guid.NewGuid();
             BookOpen(book, basisBook, order.Symbol, fill.ExecutedQuantity, fill.AveragePrice, fill.CommissionUsdt, slotId, DateTime.UtcNow);
             PersistOpenPositions(session);
@@ -2367,8 +2442,9 @@ public sealed class CopyMirrorService(
             var openFeeNote = fill.CommissionUsdt > 0m
                 ? $" fee={Fmt(fill.CommissionUsdt)}{(fill.FeeIsEstimated ? "~" : "")}"
                 : string.Empty;
+            var verb = adding ? "ADD" : "OPEN";
             PushHubEvent(session, "executed",
-                $"[{DisplayName(session)}] OPEN Futures {intent.PositionSide} {order.Symbol} " +
+                $"[{DisplayName(session)}] {verb} Futures {intent.PositionSide} {order.Symbol} " +
                 $"qty={Fmt(fill.ExecutedQuantity)} @ {Fmt(fill.AveragePrice)} x{settings.FuturesLeverage}{openFeeNote}",
                 order.Symbol, "BUY", "live", fill.ExecutedQuantity, fill.AveragePrice, quote,
                 order.OrderTimeMs, detectDelayMs, execDelay,
@@ -4185,9 +4261,18 @@ public sealed class CopyMirrorService(
 
         foreach (var b in bases)
         {
-            if (b.SlotId != Guid.Empty && known.Contains(b.SlotId) && used.Add(b.SlotId))
+            var claimedAny = false;
+            foreach (var slotId in EnumerateLotSlots(b).ToList())
             {
-                _busySlots.Add(b.SlotId);
+                if (known.Contains(slotId) && used.Add(slotId))
+                {
+                    _busySlots.Add(slotId);
+                    claimedAny = true;
+                }
+            }
+
+            if (claimedAny)
+            {
                 continue;
             }
 
@@ -4250,7 +4335,7 @@ public sealed class CopyMirrorService(
                     OpenFeesUsdt = b.OpenFeesUsdt,
                     OpenedAtUtc = b.OpenedAtUtc == default ? DateTime.UtcNow : b.OpenedAtUtc,
                     SlotId = b.SlotId,
-                    QuoteUsdt = SlotQuoteUnlocked(b.SlotId)
+                    QuoteUsdt = EnumerateLotSlots(b).Sum(SlotQuoteUnlocked)
                 });
             }
 

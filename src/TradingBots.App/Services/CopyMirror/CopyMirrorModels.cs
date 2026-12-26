@@ -87,7 +87,7 @@ public sealed class CopyMirrorSettings
     public decimal QuotePerTradeUsdt { get; set; } = 15m;
     /// <summary>
     /// Legacy por mirror. El freno real es el pool global (PoolSlots).
-    /// 1 entrada por simbolo/lado: no se refuerza mientras siga abierta.
+    /// Cada OPEN o refuerzo del lead ocupa un slot libre.
     /// </summary>
     public int MaxOpenPositions { get; set; } = 3;
     /// <summary>Minimo recomendado 3s: el order-history publico de Binance rate-limita fuerte.</summary>
